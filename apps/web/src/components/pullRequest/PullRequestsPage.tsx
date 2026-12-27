@@ -1365,8 +1365,25 @@ export function PullRequestsPage() {
     shownCount === 0 &&
     typedQuery.length === 0 &&
     (!querySettled || (showingCarried && listQuery.isPending));
+  // A sign-in can also end between the baseline and a later page.
+  const shownErrors = new Map(
+    [...listErrors, ...(listData?.errors ?? [])].map((error) => [
+      `${error.environmentId}:${error.projectId}:${error.message}`,
+      error.message,
+    ]),
+  );
   const listBody = (
     <>
+      {shownErrors.size > 0 ? (
+        <ul
+          role="status"
+          className="max-h-32 shrink-0 space-y-1 overflow-y-auto rounded-lg border border-warning/30 bg-warning-surface px-3 py-2 text-xs"
+        >
+          {[...shownErrors].map(([key, message]) => (
+            <li key={key}>{message}</li>
+          ))}
+        </ul>
+      ) : null}
       {!capabilityKnown ? (
         <PullRequestListGhost rows={7} caption={gt`Loading pull requests…`} />
       ) : !pullRequestsSupported ? (
