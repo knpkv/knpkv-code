@@ -47,6 +47,7 @@ type DriverImport = () => Promise<{ readonly driver: Pick<SourceControlDriver, "
 // Each driver is a large module graph, and most servers only ever talk to one host.
 const DRIVERS: Readonly<Record<string, DriverImport>> = {
   github: () => import("@t3tools/source-control-github/server/driver"),
+  codecommit: () => import("@t3tools/source-control-codecommit/server/driver"),
   "cursor-origin": () => import("@t3tools/source-control-cursor-origin/server/driver"),
   gitlab: () => import("@t3tools/source-control-gitlab/server/driver"),
   gitcafe: () => import("@t3tools/source-control-gitcafe/server/driver"),

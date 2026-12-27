@@ -1,0 +1,8 @@
+{
+  "approvals": [
+    {
+      "userArn": "arn:aws:sts::123456789012:assumed-role/AWSReservedSSO_Developer_abcdef/bob",
+      "approvalState": "APPROVE"
+    }
+  ]
+}

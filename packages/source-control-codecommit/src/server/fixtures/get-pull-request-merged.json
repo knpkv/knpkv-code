@@ -1,0 +1,44 @@
+{
+  "pullRequest": {
+    "pullRequestId": "102",
+    "title": "Add login form",
+    "description": "Add a login form with validation.",
+    "lastActivityDate": "2026-10-15T14:48:11.400000+02:00",
+    "creationDate": "2026-10-14T18:50:32.679000+02:00",
+    "pullRequestStatus": "CLOSED",
+    "authorArn": "arn:aws:sts::123456789012:assumed-role/AWSReservedSSO_Developer_abcdef/bob",
+    "pullRequestTargets": [
+      {
+        "repositoryName": "demo-repo",
+        "sourceReference": "refs/heads/feature/login",
+        "destinationReference": "refs/heads/main",
+        "destinationCommit": "ccaa22f6df76dde29d9f29ac525300e01f655979",
+        "sourceCommit": "27e2a11f31e9934d1cf51979c639000d517d09d2",
+        "mergeBase": "ccaa22f6df76dde29d9f29ac525300e01f655979",
+        "mergeMetadata": {
+          "isMerged": true,
+          "mergedBy": "arn:aws:sts::123456789012:assumed-role/AWSReservedSSO_Developer_abcdef/bob",
+          "mergeCommitId": "e0fda7d89f07ef6200ade0a29ad7de6cfd76c712",
+          "mergeOption": "SQUASH_MERGE"
+        }
+      }
+    ],
+    "clientRequestToken": "TOKEN-1",
+    "revisionId": "673fbeef035217034a4c99c2c644f0098916f2beb1c45e882713a9ec7176d3fd",
+    "approvalRules": [
+      {
+        "approvalRuleId": "37d7cb75-b14f-e2bb-bb4f-119db8da32d7",
+        "approvalRuleName": "Require one approval",
+        "approvalRuleContent": "{\"Version\":\"2018-11-08\",\"DestinationReferences\":[\"refs/heads/main\",\"refs/heads/release/*\",\"refs/heads/staging\"],\"Statements\":[{\"Type\":\"Approvers\",\"NumberOfApprovalsNeeded\":\"1\",\"ApprovalPoolMembers\":[\"arn:aws:sts::123456789012:assumed-role/AWSReservedSSO_Developer_*\"]}]}",
+        "ruleContentSha256": "197c732d4797a8bbfb609d6a952875cb174059fe1ba228a66d91fd735281ad4a",
+        "lastModifiedDate": "2026-10-14T18:50:32.679000+02:00",
+        "creationDate": "2026-10-14T18:50:32.679000+02:00",
+        "lastModifiedUser": "alice",
+        "originApprovalRuleTemplate": {
+          "approvalRuleTemplateId": "2054e9c4-6de7-80bb-5477-b0c2aff9f366",
+          "approvalRuleTemplateName": "Require one approval template"
+        }
+      }
+    ]
+  }
+}

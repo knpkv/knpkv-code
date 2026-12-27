@@ -1,6 +1,7 @@
 import * as AzureDevOps from "@t3tools/source-control-azure-devops/shared/definition";
 import * as Bitbucket from "@t3tools/source-control-bitbucket/shared/definition";
 import * as BitbucketDataCenter from "@t3tools/source-control-bitbucket-data-center/shared/definition";
+import * as CodeCommit from "@t3tools/source-control-codecommit/shared/definition";
 import { makeSourceControlDefinitionRegistry } from "@t3tools/source-control-core/shared/definition";
 import * as CursorOrigin from "@t3tools/source-control-cursor-origin/shared/definition";
 import * as Forgejo from "@t3tools/source-control-forgejo/shared/definition";
@@ -20,6 +21,7 @@ export { canonicalizePullRequestUrl as canonicalizeGitCafePullRequestUrl } from 
 export const builtInSourceControlDefinitions = makeSourceControlDefinitionRegistry(
   [
     GitHub.definition,
+    CodeCommit.definition,
     CursorOrigin.definition,
     GitLab.definition,
     GitCafe.definition,
@@ -31,6 +33,7 @@ export const builtInSourceControlDefinitions = makeSourceControlDefinitionRegist
   ],
   {
     claimChangeRequestUrlsFirst: [
+      CodeCommit.definition.kind,
       GitCafe.definition.kind,
       TanStackSource.definition.kind,
       CursorOrigin.definition.kind,
@@ -38,6 +41,7 @@ export const builtInSourceControlDefinitions = makeSourceControlDefinitionRegist
       GitLab.definition.kind,
     ],
     recognizeRemotesIn: [
+      CodeCommit.definition.kind,
       GitCafe.definition.kind,
       TanStackSource.definition.kind,
       CursorOrigin.definition.kind,

@@ -1,0 +1,8 @@
+{
+  "evaluation": {
+    "approved": true,
+    "overridden": false,
+    "approvalRulesSatisfied": ["Require one approval"],
+    "approvalRulesNotSatisfied": []
+  }
+}

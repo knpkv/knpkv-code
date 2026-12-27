@@ -1,0 +1,27 @@
+{
+  "pullRequest": {
+    "pullRequestId": "103",
+    "title": "Add login form",
+    "description": "Add a login form with validation.",
+    "lastActivityDate": "2026-10-23T12:00:59.583000+02:00",
+    "creationDate": "2026-10-23T11:56:28.785000+02:00",
+    "pullRequestStatus": "CLOSED",
+    "authorArn": "arn:aws:sts::123456789012:assumed-role/AWSReservedSSO_Developer_abcdef/carol",
+    "pullRequestTargets": [
+      {
+        "repositoryName": "demo-repo-6",
+        "sourceReference": "refs/heads/feature/login",
+        "destinationReference": "refs/heads/main",
+        "destinationCommit": "e6c7d61b5541f972b423a1aa47c5f654d192feb5",
+        "sourceCommit": "77315ab856e653d704d68d9577f52e736d25d4a1",
+        "mergeBase": "e6c7d61b5541f972b423a1aa47c5f654d192feb5",
+        "mergeMetadata": {
+          "isMerged": false
+        }
+      }
+    ],
+    "clientRequestToken": "TOKEN-1",
+    "revisionId": "8b6d15cd7f0849008245dce347749edfbfbbfd8377e19554217e3024c8735d94",
+    "approvalRules": []
+  }
+}

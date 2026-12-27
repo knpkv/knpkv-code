@@ -1,0 +1,41 @@
+{
+  "pullRequest": {
+    "pullRequestId": "101",
+    "title": "Add login form",
+    "description": "Add a login form with validation.",
+    "lastActivityDate": "2026-10-13T12:22:46.579000+02:00",
+    "creationDate": "2026-10-13T12:01:11.609000+02:00",
+    "pullRequestStatus": "OPEN",
+    "authorArn": "arn:aws:sts::123456789012:assumed-role/AWSReservedSSO_Developer_abcdef/alice",
+    "pullRequestTargets": [
+      {
+        "repositoryName": "demo-repo",
+        "sourceReference": "refs/heads/feature/login",
+        "destinationReference": "refs/heads/main",
+        "destinationCommit": "79ea4c3b549c530b39cdbb7a892d1f45f1a03fb9",
+        "sourceCommit": "d349f593efda93943430fb64030cf0a0825962a1",
+        "mergeBase": "79ea4c3b549c530b39cdbb7a892d1f45f1a03fb9",
+        "mergeMetadata": {
+          "isMerged": false
+        }
+      }
+    ],
+    "clientRequestToken": "TOKEN-1",
+    "revisionId": "3b29460d1433de14f08568ae68b5ff3e7c0420ad7101fd7a615e15d5ea68cdc3",
+    "approvalRules": [
+      {
+        "approvalRuleId": "d3779814-dbef-8636-1bd0-7b4df5e4f2d1",
+        "approvalRuleName": "Require one approval",
+        "approvalRuleContent": "{\"Version\":\"2018-11-08\",\"DestinationReferences\":[\"refs/heads/main\",\"refs/heads/release/*\",\"refs/heads/staging\"],\"Statements\":[{\"Type\":\"Approvers\",\"NumberOfApprovalsNeeded\":\"1\",\"ApprovalPoolMembers\":[\"arn:aws:sts::123456789012:assumed-role/AWSReservedSSO_Developer_*\"]}]}",
+        "ruleContentSha256": "197c732d4797a8bbfb609d6a952875cb174059fe1ba228a66d91fd735281ad4a",
+        "lastModifiedDate": "2026-10-13T12:01:11.609000+02:00",
+        "creationDate": "2026-10-13T12:01:11.609000+02:00",
+        "lastModifiedUser": "alice",
+        "originApprovalRuleTemplate": {
+          "approvalRuleTemplateId": "2054e9c4-6de7-80bb-5477-b0c2aff9f366",
+          "approvalRuleTemplateName": "Require one approval template"
+        }
+      }
+    ]
+  }
+}

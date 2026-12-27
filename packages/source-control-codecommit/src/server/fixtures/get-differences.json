@@ -1,0 +1,186 @@
+{
+  "differences": [
+    {
+      "beforeBlob": {
+        "blobId": "f253f774a1e8fe3c7b80e524549ea6beacf6902b",
+        "path": "src/login.ts",
+        "mode": "100644"
+      },
+      "afterBlob": {
+        "blobId": "cef2ba0c5a80d3f9fe7ad61c959e26c56425af8c",
+        "path": "src/login.ts",
+        "mode": "100644"
+      },
+      "changeType": "M"
+    },
+    {
+      "beforeBlob": {
+        "blobId": "225ef004bfc4fc9edbdf957c0606359a7597d078",
+        "path": "src/login.test.ts",
+        "mode": "100644"
+      },
+      "afterBlob": {
+        "blobId": "d27c0bebbf82daca95371e4989a95b0ab9e27e18",
+        "path": "src/login.test.ts",
+        "mode": "100644"
+      },
+      "changeType": "M"
+    },
+    {
+      "beforeBlob": {
+        "blobId": "09ae4be6d8dcff506f77b8276a81bf20a1274f6b",
+        "path": "src/index.ts",
+        "mode": "100644"
+      },
+      "afterBlob": {
+        "blobId": "01c0a1272e6976edf90e9e856c33f8a0d678c7ae",
+        "path": "src/index.ts",
+        "mode": "100644"
+      },
+      "changeType": "M"
+    },
+    {
+      "beforeBlob": {
+        "blobId": "211a23e04af8d88920fe1c80dac19e285edac9e0",
+        "path": "package.json",
+        "mode": "100644"
+      },
+      "afterBlob": {
+        "blobId": "587de4932190c79db6d18e2c483c6c5a81e121fd",
+        "path": "package.json",
+        "mode": "100644"
+      },
+      "changeType": "M"
+    },
+    {
+      "beforeBlob": {
+        "blobId": "e94483985220c6759363bba99051be4e0a589f92",
+        "path": "README.md",
+        "mode": "100644"
+      },
+      "afterBlob": {
+        "blobId": "3b97c57cd889fec450bac02d68b0e93dc4b7ca12",
+        "path": "README.md",
+        "mode": "100644"
+      },
+      "changeType": "M"
+    },
+    {
+      "beforeBlob": {
+        "blobId": "7f7b6dd08b37bb124f6535cd3120a08daaa9ab63",
+        "path": "src/module-6.ts",
+        "mode": "100644"
+      },
+      "afterBlob": {
+        "blobId": "e09dde4651014251da4e334492f7e03f5db02753",
+        "path": "src/module-6.ts",
+        "mode": "100644"
+      },
+      "changeType": "M"
+    },
+    {
+      "beforeBlob": {
+        "blobId": "25292b8420567e76e4aeb54c5a244c2771d43669",
+        "path": "src/module-7.ts",
+        "mode": "100644"
+      },
+      "afterBlob": {
+        "blobId": "6c7c8422d15cfcb9d96bc9b952ba3eb0cf04896e",
+        "path": "src/module-7.ts",
+        "mode": "100644"
+      },
+      "changeType": "M"
+    },
+    {
+      "beforeBlob": {
+        "blobId": "ae4aab32baaa6071449e2f6353d082966c04e062",
+        "path": "src/module-8.ts",
+        "mode": "100644"
+      },
+      "afterBlob": {
+        "blobId": "edead515890edfe5efa43ccc86b6ab9f88e8a6a1",
+        "path": "src/module-8.ts",
+        "mode": "100644"
+      },
+      "changeType": "M"
+    },
+    {
+      "beforeBlob": {
+        "blobId": "ba7fa0e1ef0bd57d8f70f1e57c177f8115d03c88",
+        "path": "src/module-9.ts",
+        "mode": "100644"
+      },
+      "afterBlob": {
+        "blobId": "bd5112066f6607a9d7ad16a381a5019a8f3a3ba7",
+        "path": "src/module-9.ts",
+        "mode": "100644"
+      },
+      "changeType": "M"
+    },
+    {
+      "beforeBlob": {
+        "blobId": "3f06ad6d428b518efa35a76261b7ec8d366c8da1",
+        "path": "src/module-10.ts",
+        "mode": "100644"
+      },
+      "afterBlob": {
+        "blobId": "5f21daf8871569b6eeefe79a2e0f55a99cfd764e",
+        "path": "src/module-10.ts",
+        "mode": "100644"
+      },
+      "changeType": "M"
+    },
+    {
+      "beforeBlob": {
+        "blobId": "bb9ed86f6fcc8773b74bab6b06b9f02033af8ad7",
+        "path": "src/module-11.ts",
+        "mode": "100644"
+      },
+      "afterBlob": {
+        "blobId": "ea8194d496472ff3ac9c110663ef0e4be7c74f8a",
+        "path": "src/module-11.ts",
+        "mode": "100644"
+      },
+      "changeType": "M"
+    },
+    {
+      "beforeBlob": {
+        "blobId": "2bf5fe500bcfa54294a7f7951458ef004add92e8",
+        "path": "src/module-12.ts",
+        "mode": "100644"
+      },
+      "afterBlob": {
+        "blobId": "7008728176d9fe0dd06012079634aad4537850fb",
+        "path": "src/module-12.ts",
+        "mode": "100644"
+      },
+      "changeType": "M"
+    },
+    {
+      "beforeBlob": {
+        "blobId": "754c61c1e977505f3b476b8582e2448fa74ff80c",
+        "path": "src/module-13.ts",
+        "mode": "100644"
+      },
+      "afterBlob": {
+        "blobId": "dbd9a3bddd9445852a22ff11d76b17d857a7f995",
+        "path": "src/module-13.ts",
+        "mode": "100644"
+      },
+      "changeType": "M"
+    },
+    {
+      "beforeBlob": {
+        "blobId": "bf8149b4af50277b9e62937f94a4af85dee7191b",
+        "path": "src/module-14.ts",
+        "mode": "100644"
+      },
+      "afterBlob": {
+        "blobId": "ff5c8e93197933338b5903eebff0a2a1c9c83466",
+        "path": "src/module-14.ts",
+        "mode": "100644"
+      },
+      "changeType": "M"
+    }
+  ]
+}
