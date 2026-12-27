@@ -1458,6 +1458,17 @@ const make = Effect.gen(function* () {
             }),
           );
         }
+        // A CodeCommit console link names no account, so the thread's own project settles it.
+        const ownIdentity = own?.project.repositoryIdentity;
+        if (
+          own?.host === host &&
+          ownIdentity &&
+          sourceControlDefinitions
+            .get(ownIdentity.provider)
+            .isChangeRequestInRepository(ownIdentity, { host, repository, number: ref.number })
+        ) {
+          return Effect.succeed(own);
+        }
         const referenceKey = `${host}/${repository}`.toLowerCase();
         const repositoryKey = sourceControlDefinitions.canonicalRepositoryKey(referenceKey);
         // A host that spells one repository several ways (Azure's SSH and legacy clone hosts)
