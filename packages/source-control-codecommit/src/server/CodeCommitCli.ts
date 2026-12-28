@@ -56,6 +56,7 @@ export interface Location {
   /** False when a repository was asked for by name alone, which can exist in several accounts. */
   readonly accountNamed: boolean;
 }
+type SignInLocation = Pick<Location, "profile" | "region" | "owner">;
 
 const CODECOMMIT_HELPER = /\baws\b[\s\S]*\bcodecommit\s+credential-helper\b/u;
 
@@ -112,7 +113,7 @@ const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const profilesByOwner = yield* Ref.make<ReadonlyMap<string, Location>>(new Map());
 
-  const execute = Effect.fn("CodeCommitCli.execute")(function* (input: {
+  const executeOnce = Effect.fn("CodeCommitCli.execute")(function* (input: {
     readonly cwd: string;
     readonly args: ReadonlyArray<string>;
     readonly profile: string | null;
@@ -149,33 +150,22 @@ const make = Effect.gen(function* () {
     if (result.stdoutTruncated || result.stdoutInvalidUtf8)
       return yield* new Errors.CodeCommitDecodeError({ operation });
     return result.stdout;
-  }, Api.retryThrottled);
-
-  const readCaller = (at: Pick<Location, "cwd" | "profile" | "region">) =>
-    execute({ ...at, args: ["sts", "get-caller-identity"] }).pipe(
-      Effect.flatMap(decodeAnswer("get-caller-identity", Json.CallerIdentity)),
-    );
+  });
+  const execute = (input: Parameters<typeof executeOnce>[0]) =>
+    executeOnce(input).pipe(Api.retryThrottled);
 
   const credentialKey = (at: Pick<Location, "profile" | "region">) =>
     `${at.region}\u0000${at.profile ?? ""}`;
-  const callers = yield* Cache.makeWith(
-    (key: string) => {
-      const [region = "", profile = ""] = key.split("\u0000");
-      return readCaller({ cwd: ".", profile: profile || null, region });
-    },
-    { capacity: 64, timeToLive: (exit) => (Exit.isSuccess(exit) ? IDENTITY_TTL : 0) },
-  );
-  const getCallerIdentity = (at: Pick<Location, "profile" | "region">) =>
-    Cache.get(callers, credentialKey(at));
-
-  // Kept in memory only. The AWS CLI renews temporary ones minutes before they expire.
-  const credentials = yield* Cache.makeWith(
-    (key: string) => {
-      const [region = "", profile = ""] = key.split("\u0000");
+  // Kept in memory only. The AWS CLI renews temporary ones minutes before they expire. The caller
+  // is asked with these same credentials, so an account always belongs to what signs the reads.
+  const signIns = yield* Cache.makeWith(
+    Effect.fn("CodeCommitCli.signIn")(function* (key: string) {
+      const [region = "", profileName = ""] = key.split("\u0000");
+      const profile = profileName || null;
       const operation = "export-credentials";
-      return execute({
+      const credentials = yield* execute({
         cwd: ".",
-        profile: profile || null,
+        profile,
         region,
         args: ["configure", operation, "--format", "process"],
       }).pipe(
@@ -185,34 +175,25 @@ const make = Effect.gen(function* () {
           SchemaError: () => Effect.fail(new Errors.CodeCommitDecodeError({ operation })),
         }),
       );
-    },
+      const { GetCallerIdentityResponse } = yield* Api.send(httpClient, {
+        region,
+        profile,
+        credentials,
+        operation: "get-caller-identity",
+        input: {},
+      }).pipe(
+        Api.retryThrottled,
+        Effect.flatMap(decodeAnswer("get-caller-identity", Json.SignedCallerIdentity)),
+      );
+      return { credentials, caller: GetCallerIdentityResponse.GetCallerIdentityResult };
+    }),
     { capacity: 64, timeToLive: (exit) => (Exit.isSuccess(exit) ? IDENTITY_TTL : 0) },
   );
-
-  const read = Effect.fn("CodeCommitCli.read")(function* <
-    S extends Schema.Codec<unknown, unknown, never, never>,
-  >(
-    { region, profile }: Pick<Location, "profile" | "region">,
-    operation: Api.ReadOperation,
-    input: Schema.JsonObject,
-    schema: S,
-  ) {
-    const key = credentialKey({ region, profile });
-    const answer = yield* Cache.get(credentials, key).pipe(
-      Effect.flatMap((signedIn) =>
-        Api.send(httpClient, { region, profile, credentials: signedIn, operation, input }).pipe(
-          Api.retryThrottled,
-        ),
-      ),
-      Effect.tapErrorTag("CodeCommitCredentialsError", () => Cache.invalidate(credentials, key)),
-    );
-    return yield* decodeAnswer(operation, schema)(answer);
-  });
 
   // An SSO profile names its account in the AWS config, which stays readable while signed out.
   const accounts = yield* Cache.makeWith(
     (key: string) => {
-      const [region = "", profile = ""] = key.split("\u0000");
+      const profile = key.split("\u0000")[1];
       return execute({
         cwd: ".",
         profile: profile || null,
@@ -221,14 +202,53 @@ const make = Effect.gen(function* () {
         Effect.map((value) => value.trim()),
         Effect.catchTags({ CodeCommitCommandFailedError: () => Effect.succeed("") }),
         Effect.filterOrElse(isAwsAccountId, () =>
-          getCallerIdentity({ region, profile: profile || null }).pipe(
-            Effect.map((caller) => caller.Account),
-          ),
+          Cache.get(signIns, key).pipe(Effect.map(({ caller }) => caller.Account)),
         ),
       );
     },
     { capacity: 64, timeToLive: (exit) => (Exit.isSuccess(exit) ? IDENTITY_TTL : 0) },
   );
+
+  /**
+   * The sign-in for this location's account. A profile can be pointed at another account between
+   * reading its account and its credentials, and a pull request number exists in both.
+   */
+  const signInTo = Effect.fn("CodeCommitCli.signInTo")(
+    function* (at: SignInLocation) {
+      const key = credentialKey(at);
+      const signedIn = yield* Cache.get(signIns, key);
+      if (signedIn.caller.Account === at.owner) return signedIn;
+      yield* Cache.invalidate(signIns, key);
+      yield* Cache.invalidate(accounts, key);
+      return yield* new Errors.CodeCommitNotFoundError({
+        operation: "signIn",
+        resource: "repository",
+      });
+    },
+    Effect.retry({ times: 1, while: (error) => error._tag === "CodeCommitNotFoundError" }),
+  );
+  const getCallerIdentity = (at: SignInLocation) =>
+    signInTo(at).pipe(Effect.map(({ caller }) => caller));
+
+  const read = Effect.fn("CodeCommitCli.read")(function* <
+    S extends Schema.Codec<unknown, unknown, never, never>,
+  >(at: SignInLocation, operation: Api.ReadOperation, input: Schema.JsonObject, schema: S) {
+    const { region, profile } = at;
+    const { credentials } = yield* signInTo(at);
+    const answer = yield* Api.send(httpClient, {
+      region,
+      profile,
+      credentials,
+      operation,
+      input,
+    }).pipe(
+      Api.retryThrottled,
+      Effect.tapErrorTag("CodeCommitCredentialsError", () =>
+        Cache.invalidate(signIns, credentialKey(at)),
+      ),
+    );
+    return yield* decodeAnswer(operation, schema)(answer);
+  });
 
   const readProfile = Effect.fn("CodeCommitCli.readProfile")(function* (
     cwd: string,
@@ -315,7 +335,8 @@ const make = Effect.gen(function* () {
   });
 
   // A name alone can match a repository in another account, and a profile can be pointed at
-  // another account while its answer is cached. Neither may decide where a write goes.
+  // another account while its answer is cached. Neither may decide where a write goes, so a
+  // throttled write also asks again which account it goes to.
   const command = Effect.fn("CodeCommitCli.command")(function* (
     at: Location,
     args: ReadonlyArray<string>,
@@ -325,14 +346,12 @@ const make = Effect.gen(function* () {
       resource: "repository",
     });
     if (!at.accountNamed) return yield* wrongAccount;
-    if ((yield* readCaller(at)).Account !== at.owner) return yield* wrongAccount;
-    yield* execute({
-      cwd: at.cwd,
-      args: ["codecommit", ...args],
-      profile: at.profile,
-      region: at.region,
-    });
-  });
+    const caller = yield* executeOnce({ ...at, args: ["sts", "get-caller-identity"] }).pipe(
+      Effect.flatMap(decodeAnswer("get-caller-identity", Json.CallerIdentity)),
+    );
+    if (caller.Account !== at.owner) return yield* wrongAccount;
+    yield* executeOnce({ ...at, args: ["codecommit", ...args] });
+  }, Api.retryThrottled);
 
   const requireRepository = (at: Pick<Location, "repository">, pr: Json.PullRequestRecord) =>
     // Numbers are unique per account, so another repository's pull request can answer.
@@ -343,7 +362,7 @@ const make = Effect.gen(function* () {
           resource: "pull-request",
         });
 
-  const readPullRequest = (at: Pick<Location, "profile" | "region">, pullRequestId: string) =>
+  const readPullRequest = (at: SignInLocation, pullRequestId: string) =>
     read(at, "get-pull-request", { pullRequestId }, Json.PullRequest).pipe(
       Effect.map((answer) => answer.pullRequest),
     );
@@ -355,8 +374,8 @@ const make = Effect.gen(function* () {
   // A closed pull request cannot be edited or opened again, so lists read each one once.
   const listed = yield* Cache.makeWith(
     Effect.fn("CodeCommitCli.readListed")(function* (key: string) {
-      const [region = "", profileName = "", , pullRequestId = ""] = key.split("\u0000");
-      const at = { region, profile: profileName || null };
+      const [region = "", profileName = "", owner = "", pullRequestId = ""] = key.split("\u0000");
+      const at = { region, profile: profileName || null, owner };
       const slots = yield* Cache.get(listSlots, credentialKey(at));
       return yield* slots.withPermit(readPullRequest(at, pullRequestId));
     }),

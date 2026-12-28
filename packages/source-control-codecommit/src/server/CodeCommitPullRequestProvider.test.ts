@@ -49,7 +49,9 @@ interface AwsCall {
   readonly sessionToken: string;
 }
 
-type Answer = { readonly text: string } | { readonly exception: string; readonly stderr?: string };
+type Answer =
+  | { readonly text: string; readonly status?: number }
+  | { readonly exception: string; readonly stderr?: string };
 const answer = (value: Schema.Json): Answer => ({ text: encode(value) });
 const file = (name: string): Answer => ({ text: fixture(name) });
 
@@ -67,16 +69,20 @@ const cliCall = ({ args }: SourceControlProcessInput): AwsCall => ({
 });
 
 /** The fake sign-in uses the profile's name as the access key, so a request says who signed it. */
-const httpsCall = ({ headers, body }: HttpClientRequest.HttpClientRequest): AwsCall => ({
-  via: "https",
-  operation: (headers["x-amz-target"]?.split(".")[1] ?? "")
-    .replace(/\B[A-Z]/gu, (letter) => `-${letter}`)
-    .toLowerCase(),
-  profile: /Credential=(\w+)\//u.exec(headers.authorization ?? "")?.[1] ?? "",
-  input: decodeText(body._tag === "Uint8Array" ? new TextDecoder().decode(body.body) : "{}"),
-  args: [],
-  sessionToken: headers["x-amz-security-token"] ?? "",
-});
+const httpsCall = ({ headers, body }: HttpClientRequest.HttpClientRequest): AwsCall => {
+  const text = body._tag === "Uint8Array" ? new TextDecoder().decode(body.body) : "";
+  const action = new URLSearchParams(text).get("Action");
+  return {
+    via: "https",
+    operation: (action ?? headers["x-amz-target"]?.split(".")[1] ?? "")
+      .replace(/\B[A-Z]/gu, (letter) => `-${letter}`)
+      .toLowerCase(),
+    profile: /Credential=(\w+)\//u.exec(headers.authorization ?? "")?.[1] ?? "",
+    input: action === null ? decodeText(text) : {},
+    args: [],
+    sessionToken: headers["x-amz-security-token"] ?? "",
+  };
+};
 
 const SECRET = "secret-access-key";
 const signIn = (profile: string, sessionToken = "session-token") =>
@@ -98,8 +104,14 @@ const RESPONSES: Readonly<Record<string, string>> = {
   "list-pull-requests": "list-pull-requests-open.json",
 };
 
-const callerOf = (account: string) =>
-  answer({ Account: account, Arn: `arn:aws:sts::${account}:assumed-role/Developer/bob` });
+const callerOf = (account: string, via: AwsCall["via"]) => {
+  const caller = { Account: account, Arn: `arn:aws:sts::${account}:assumed-role/Developer/bob` };
+  return answer(
+    via === "cli"
+      ? caller
+      : { GetCallerIdentityResponse: { GetCallerIdentityResult: { ...caller, UserId: "id" } } },
+  );
+};
 
 /** Checkouts `/first` and `/second` hold the same repository name in two AWS accounts. */
 const setup = Effect.fn("test.setup")(function* (
@@ -111,7 +123,7 @@ const setup = Effect.fn("test.setup")(function* (
     const overridden = override(call);
     if (overridden) return overridden;
     const account = ACCOUNTS[call.profile] ?? "";
-    if (call.operation === "get-caller-identity") return callerOf(account);
+    if (call.operation === "get-caller-identity") return callerOf(account, call.via);
     if (call.operation === "export-credentials") return signIn(call.profile);
     if (call.args[0] === "configure") return { text: `${account}\n` };
     const response = RESPONSES[call.operation];
@@ -127,7 +139,7 @@ const setup = Effect.fn("test.setup")(function* (
           return HttpClientResponse.fromWeb(
             request,
             "text" in result
-              ? new Response(result.text)
+              ? new Response(result.text, { status: result.status ?? 200 })
               : new Response(encode({ __type: `com.amazonaws#${result.exception}` }), {
                   status: 400,
                 }),
@@ -297,14 +309,21 @@ it.effect.each([
     reviewDecision: "approved",
     mergeability: "unknown",
   },
+  {
+    why: "conflicting when its approvals cannot be read",
+    override: (call: AwsCall) =>
+      call.operation === "get-pull-request-approval-states"
+        ? { exception: "InternalFailure" }
+        : withConflicts(call),
+    reviewDecision: undefined,
+    mergeability: "conflicting",
+  },
 ])("says in the list that an open pull request is $why", ({ override, ...status }) =>
   Effect.gen(function* () {
     const { provider } = yield* setup(override);
     const { items } = yield* provider.listChangeRequests(listing);
-    expect(items[0]).toMatchObject({
-      reviewDecision: status.reviewDecision,
-      mergeability: status.mergeability,
-    });
+    expect(items[0]?.reviewDecision).toBe(status.reviewDecision);
+    expect(items[0]?.mergeability).toBe(status.mergeability);
   }),
 );
 
@@ -323,7 +342,17 @@ it.effect.each([
     why: "the profile now signs in to another account",
     target: input,
     override: (call: AwsCall) =>
-      call.operation === "get-caller-identity" ? callerOf("222222222222") : undefined,
+      call.operation === "get-caller-identity" && call.via === "cli"
+        ? callerOf("222222222222", call.via)
+        : undefined,
+  },
+  {
+    why: "the credentials belong to another account than the profile says",
+    target: input,
+    override: (call: AwsCall) =>
+      call.operation === "get-caller-identity" && call.via === "https"
+        ? callerOf("222222222222", call.via)
+        : undefined,
   },
   {
     why: "the number belongs to another repository",
@@ -387,6 +416,74 @@ it.effect("names the profile whose sign-in expired and how to sign in again", ()
     const error = yield* provider.listChangeRequests(listing).pipe(Effect.flip);
     expect(error.reason).toBe("unauthenticated");
     expect(error.accessHint).toContain("aws sso login --profile first");
+  }),
+);
+
+it.effect.each(["get-pull-request-approval-states", "get-merge-conflicts"])(
+  "asks to sign in again when the session ends at %s of a list",
+  (operation) =>
+    Effect.gen(function* () {
+      const { provider } = yield* setup((call) =>
+        call.operation === operation ? { exception: "ExpiredTokenException" } : undefined,
+      );
+      const error = yield* provider.listChangeRequests(listing).pipe(Effect.flip);
+      expect(error.reason).toBe("unauthenticated");
+    }),
+);
+
+it.effect("never reads one account's pull request before it writes to another", () =>
+  Effect.gen(function* () {
+    let account = "111111111111";
+    let refused = false;
+    // The session token names the account the credentials were exported for.
+    const { provider, requests, writes } = yield* setup((call) => {
+      if (call.operation === "export-credentials") return signIn(call.profile, account);
+      if (call.args[0] === "configure") return { text: `${account}\n` };
+      if (call.operation === "get-caller-identity")
+        return callerOf(call.via === "cli" ? account : call.sessionToken, call.via);
+      return refused && call.via === "https" ? { exception: "ExpiredTokenException" } : undefined;
+    });
+    yield* provider.listChangeRequests(listing);
+    // New credentials half a minute later outlive what is known about the account.
+    yield* TestClock.adjust("30 seconds");
+    refused = true;
+    yield* provider.listChangeRequests(listing).pipe(Effect.flip);
+    refused = false;
+    yield* provider.listChangeRequests(listing);
+    account = "222222222222";
+    yield* TestClock.adjust("31 seconds");
+    requests.length = 0;
+    yield* provider.runAction({
+      ...input,
+      repository: "222222222222/demo-repo",
+      action: "close",
+    });
+    const readFrom = requests.filter((call) => call.operation === "get-pull-request");
+    expect(readFrom.map((call) => call.sessionToken)).toEqual(["222222222222"]);
+    expect(writes()).toHaveLength(1);
+  }),
+);
+
+it.effect.each([
+  { why: "again to the same account", account: "111111111111", tag: "Success", sent: 2 },
+  { why: "not to another account", account: "222222222222", tag: "Failure", sent: 1 },
+])("sends a throttled write $why", ({ account, tag, sent }) =>
+  Effect.gen(function* () {
+    let throttled = false;
+    const { provider, writes } = yield* setup((call) => {
+      if (call.operation === "update-pull-request-status" && !throttled) {
+        throttled = true;
+        return { exception: "ThrottlingException" };
+      }
+      return throttled && call.via === "cli" && call.operation === "get-caller-identity"
+        ? callerOf(account, call.via)
+        : undefined;
+    });
+    const result = yield* provider
+      .runAction({ ...input, action: "close" })
+      .pipe(Effect.result, withoutRetryWaits);
+    expect(result._tag).toBe(tag);
+    expect(writes()).toHaveLength(sent);
   }),
 );
 
@@ -454,12 +551,13 @@ it.effect.each([
   { operation: "export-credentials", failures: 100, calls: 8 },
   { operation: "get-pull-request", failures: 2, calls: 3 },
   { operation: "get-pull-request", failures: 100, calls: 8 },
+  { operation: "get-pull-request", failures: 100, calls: 8, answer: { text: "", status: 429 } },
 ])("asks $calls times when AWS throttles $operation $failures times", (row) =>
   Effect.gen(function* () {
     let refused = 0;
     const { provider, requests } = yield* setup((call) =>
       call.operation === row.operation && refused++ < row.failures
-        ? { exception: "TooManyRequestsException" }
+        ? (row.answer ?? { exception: "TooManyRequestsException" })
         : undefined,
     );
     const result = yield* provider

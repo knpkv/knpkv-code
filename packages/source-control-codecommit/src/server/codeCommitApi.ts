@@ -30,14 +30,39 @@ const OPERATIONS = {
 /** Reads only: a write must name its account, which `CodeCommitCli.command` checks. */
 export type ReadOperation = keyof typeof OPERATIONS;
 
-const CONTENT_TYPE = "application/x-amz-json-1.1";
 const NO_REDIRECT: RequestInit = { redirect: "manual" };
 const TIMEOUT = "30 seconds";
 
 const encodeBody = Schema.encodeSync(Schema.fromJsonString(Schema.Json));
 const decodeFailure = Schema.decodeUnknownOption(
-  Schema.fromJsonString(Schema.Struct({ __type: Schema.String })),
+  Schema.fromJsonString(
+    Schema.Union([
+      Schema.Struct({ __type: Schema.String }),
+      Schema.Struct({ Error: Schema.Struct({ Code: Schema.String }) }),
+    ]),
+  ),
 );
+
+const requestTo = (
+  region: string,
+  operation: ReadOperation | "get-caller-identity",
+  input: Schema.JsonObject,
+) =>
+  operation === "get-caller-identity"
+    ? {
+        service: "sts",
+        url: `https://sts.${region}.amazonaws.com/`,
+        headers: { accept: "application/json" },
+        contentType: "application/x-www-form-urlencoded",
+        body: "Action=GetCallerIdentity&Version=2011-06-15",
+      }
+    : {
+        service: "codecommit",
+        url: `https://codecommit.${region}.amazonaws.com/`,
+        headers: { "x-amz-target": `CodeCommit_20150413.${OPERATIONS[operation]}` },
+        contentType: "application/x-amz-json-1.1",
+        body: encodeBody(input),
+      };
 
 /** AWS allows about 50 pull request reads at once and then two a second for each account. */
 export const retryThrottled = <A, R>(effect: Effect.Effect<A, Errors.CodeCommitError, R>) =>
@@ -51,7 +76,7 @@ export interface ReadRequest {
   readonly region: string;
   readonly profile: string | null;
   readonly credentials: Json.Credentials;
-  readonly operation: ReadOperation;
+  readonly operation: ReadOperation | "get-caller-identity";
   readonly input: Schema.JsonObject;
 }
 
@@ -61,30 +86,36 @@ export const send = Effect.fn("codeCommitApi.send")(function* (
   { region, profile, credentials, operation, input }: ReadRequest,
 ) {
   const failed = new Errors.CodeCommitCommandFailedError({ operation });
-  const body = encodeBody(input);
+  const { contentType, ...request } = requestTo(region, operation, input);
   const signed = yield* Effect.tryPromise({
     try: () =>
       new AwsV4Signer({
+        ...request,
         method: "POST",
-        url: `https://codecommit.${region}.amazonaws.com/`,
-        headers: { "x-amz-target": `CodeCommit_20150413.${OPERATIONS[operation]}` },
-        body,
+        region,
         accessKeyId: credentials.AccessKeyId,
         secretAccessKey: Redacted.value(credentials.SecretAccessKey),
         ...(credentials.SessionToken === undefined
           ? {}
           : { sessionToken: Redacted.value(credentials.SessionToken) }),
-        service: "codecommit",
-        region,
       }).sign(),
     catch: () => failed,
   });
   const response = yield* httpClient
-    .pipe(HttpClient.retryTransient({ times: 2, schedule: Schedule.exponential("200 millis") }))
+    .pipe(
+      // `retryTransient` would retry a 429 too, on top of `retryThrottled`.
+      HttpClient.transformResponse(
+        Effect.filterOrFail(
+          ({ status }) => status !== 429,
+          () => new Errors.CodeCommitThrottledError({ operation, profile }),
+        ),
+      ),
+      HttpClient.retryTransient({ times: 2, schedule: Schedule.exponential("200 millis") }),
+    )
     .execute(
       HttpClientRequest.post(signed.url).pipe(
         HttpClientRequest.setHeaders(signed.headers),
-        HttpClientRequest.bodyText(body, CONTENT_TYPE),
+        HttpClientRequest.bodyText(request.body, contentType),
       ),
     )
     .pipe(
@@ -95,11 +126,12 @@ export const send = Effect.fn("codeCommitApi.send")(function* (
       Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
       Effect.provideService(FetchHttpClient.RequestInit, NO_REDIRECT),
       Effect.timeout(TIMEOUT),
-      Effect.mapError(() => failed),
+      Effect.mapError((error) => (error._tag === "CodeCommitThrottledError" ? error : failed)),
     );
   if (response.status === 200) return response.text;
   const failure = decodeFailure(response.text);
   if (failure._tag === "None") return yield* failed;
-  const exception = failure.value.__type.split("#").at(-1) ?? "";
+  const name = "__type" in failure.value ? failure.value.__type : failure.value.Error.Code;
+  const exception = name.split("#").at(-1) ?? "";
   return yield* Errors.classifyCodeCommitException(operation, exception, profile);
 });

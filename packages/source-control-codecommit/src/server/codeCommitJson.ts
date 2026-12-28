@@ -74,6 +74,11 @@ export type Credentials = typeof Credentials.Type;
 
 export const CallerIdentity = Schema.Struct({ Arn: Schema.String, Account: Schema.String });
 
+/** The same answer over HTTPS, which the AWS CLI unwraps. */
+export const SignedCallerIdentity = Schema.Struct({
+  GetCallerIdentityResponse: Schema.Struct({ GetCallerIdentityResult: CallerIdentity }),
+});
+
 export const ApprovalStates = Schema.Struct({
   approvals: Schema.Array(
     Schema.Struct({

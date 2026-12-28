@@ -234,6 +234,16 @@ function toReviewThreads(
   );
 }
 
+/** Goes on without a detail AWS did not give, but never hides that the user must sign in again. */
+const unlessSignedOut =
+  <const B>(fallback: B) =>
+  <A, R>(effect: Effect.Effect<A, Errors.CodeCommitError, R>) =>
+    Effect.catchIf(
+      effect,
+      (error) => error._tag !== "CodeCommitCredentialsError",
+      () => Effect.succeed(fallback),
+    );
+
 export const make = Effect.gen(function* () {
   const cli = yield* CodeCommitCli.CodeCommitCli;
 
@@ -290,10 +300,7 @@ export const make = Effect.gen(function* () {
     pr: Json.PullRequestRecord,
   ) {
     const [approval, mergeability] = yield* Effect.all(
-      [
-        readApproval(at, pr),
-        readMergeability(at, pr).pipe(Effect.orElseSucceed(() => "unknown" as const)),
-      ],
+      [readApproval(at, pr), readMergeability(at, pr).pipe(unlessSignedOut("unknown" as const))],
       { concurrency: "unbounded" },
     );
     return { ...approval, mergeability };
@@ -307,11 +314,14 @@ export const make = Effect.gen(function* () {
   ) {
     const row = toChangeRequest(at, pr);
     if (brief || row.state !== "open") return row;
-    const status = yield* readStatus(at, pr).pipe(Effect.option);
-    return Option.match(status, {
-      onNone: () => row,
-      onSome: ({ decision, mergeability }) => ({ ...row, reviewDecision: decision, mergeability }),
-    });
+    const [approval, mergeability] = yield* Effect.all(
+      [
+        readApproval(at, pr).pipe(unlessSignedOut(null)),
+        readMergeability(at, pr).pipe(unlessSignedOut("unknown" as const)),
+      ],
+      { concurrency: "unbounded" },
+    );
+    return { ...row, mergeability, ...(approval && { reviewDecision: approval.decision }) };
   });
 
   const getDetail = Effect.fn("CodeCommitPullRequestProvider.getDetail")(function* (input: Input) {
@@ -320,7 +330,7 @@ export const make = Effect.gen(function* () {
     const [status, options, changes, viewer] = yield* Effect.all(
       [
         readStatus(at, pr),
-        readMergeOptions(at, pr).pipe(Effect.orElseSucceed(() => new Set<string>())),
+        readMergeOptions(at, pr).pipe(unlessSignedOut(new Set<string>())),
         cli
           .getDifferences(at, { before: target.mergeBase, after: target.sourceCommit })
           .pipe(Effect.option),
