@@ -184,9 +184,12 @@ function LinkRowImpl({
       ? {
           ...reference,
           host: link.host,
+          provider: linkHost.kind,
           environmentId: threadRef.environmentId,
           state: status.state,
           isDraft,
+          ...(status.mergeability === undefined ? {} : { mergeability: status.mergeability }),
+          ...(reviewDecision == null ? {} : { reviewDecision }),
           ...(link.stack === null ? {} : { stack: link.stack }),
         }
       : null;

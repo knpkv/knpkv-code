@@ -641,6 +641,29 @@ describe("pull request quick actions", () => {
     });
     expect(pullRequestQuickActions({ state: "open", isDraft: false }, gitlab)).toEqual([]);
   });
+
+  it("offers no merge on a CodeCommit row known to conflict or to lack an approval", () => {
+    const row = {
+      state: "open",
+      isDraft: false,
+      provider: SourceControlProviderKind.make("codecommit"),
+    } as const;
+    const actions = new Set<PullRequestAction>(["merge", "close"]);
+    const offered = [
+      {},
+      { mergeability: "unknown" },
+      { mergeability: "mergeable", reviewDecision: "approved" },
+      { mergeability: "conflicting", reviewDecision: "approved" },
+      { mergeability: "mergeable", reviewDecision: "review-required" },
+    ] as const;
+    expect(
+      offered.map((status) => pullRequestQuickActions({ ...row, ...status }, actions)),
+    ).toEqual([["close", "merge"], ["close", "merge"], ["close", "merge"], ["close"], ["close"]]);
+    const github = { ...row, provider: SourceControlProviderKind.make("github") };
+    expect(
+      offered.map((status) => pullRequestQuickActions({ ...github, ...status }, actions)),
+    ).toEqual(offered.map(() => ["close", "merge"]));
+  });
 });
 
 describe("findProjectForRepository", () => {

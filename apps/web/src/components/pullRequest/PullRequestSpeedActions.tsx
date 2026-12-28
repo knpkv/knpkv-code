@@ -25,7 +25,10 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 type PullRequestSpeedActionEntry = Pick<
   EnvironmentPullRequestEntry,
   "environmentId" | "projectId" | "host" | "repository" | "number" | "state" | "isDraft"
-> & { readonly stack?: object | undefined };
+> &
+  Partial<Pick<EnvironmentPullRequestEntry, "provider" | "mergeability" | "reviewDecision">> & {
+    readonly stack?: object | undefined;
+  };
 
 export interface PullRequestSpeedActionResult<Entry = EnvironmentPullRequestEntry> {
   readonly entry: Entry;

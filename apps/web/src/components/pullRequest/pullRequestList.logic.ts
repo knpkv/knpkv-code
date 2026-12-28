@@ -986,9 +986,13 @@ export function pullRequestHostActions(
 }
 
 export function pullRequestQuickActions(
-  entry: Pick<EnvironmentPullRequestEntry, "state" | "isDraft">,
+  entry: Pick<EnvironmentPullRequestEntry, "state" | "isDraft"> &
+    Partial<Pick<EnvironmentPullRequestEntry, "provider" | "mergeability" | "reviewDecision">>,
   hostActions: ReadonlySet<PullRequestAction>,
 ): ReadonlyArray<PullRequestQuickAction> {
+  const blocked =
+    entry.provider === "codecommit" &&
+    (entry.mergeability === "conflicting" || entry.reviewDecision === "review-required");
   const forState: ReadonlyArray<PullRequestQuickAction> =
     entry.state === "merged"
       ? []
@@ -996,7 +1000,9 @@ export function pullRequestQuickActions(
         ? ["reopen"]
         : entry.isDraft
           ? ["close", "ready"]
-          : ["close", "merge"];
+          : blocked
+            ? ["close"]
+            : ["close", "merge"];
   return forState.filter((action) => hostActions.has(action));
 }
 
