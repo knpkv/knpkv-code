@@ -193,7 +193,7 @@ export const make = Effect.gen(function* () {
             });
             const records = yield* Effect.forEach(
               page.pullRequestIds,
-              (id) => cli.getPullRequest(at, Number(id)),
+              (id) => cli.getListedPullRequest(at, id),
               { concurrency: "unbounded" },
             );
             items.push(

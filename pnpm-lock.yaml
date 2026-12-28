@@ -2783,6 +2783,9 @@ importers:
       '@t3tools/source-control-core':
         specifier: workspace:*
         version: link:../source-control-core
+      aws4fetch:
+        specifier: 1.0.20
+        version: 1.0.20
       diff:
         specifier: 8.0.3
         version: 8.0.3

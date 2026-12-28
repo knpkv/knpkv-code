@@ -99,7 +99,7 @@ function toChangeRequest(
     number,
     title: pr.title,
     url: codeCommitPullRequestUrl(at.region, { owner: at.owner, name: at.repository }, number),
-    author: Json.actorFromArn(pr.authorArn),
+    author: Json.authorOf(pr),
     headBranch: Json.branchName(target.sourceReference),
     baseBranch: Json.branchName(target.destinationReference),
     state,
@@ -148,6 +148,7 @@ const RESUME_NUMBERS = 5;
 const MAX_LIST_PAGES = 100;
 // Each row costs an AWS call, and unlike open pull requests every repository has a page of these.
 const CLOSED_ROWS_PER_READ = 10;
+const STATUS_READS_AT_ONCE = 4;
 
 // T3 takes at most 128 plain characters here, and one of AWS's own page tokens is longer.
 const encodeListPosition = ({ status, after }: ListPosition) =>
@@ -296,6 +297,21 @@ export const make = Effect.gen(function* () {
       { concurrency: "unbounded" },
     );
     return { ...approval, mergeability };
+  });
+
+  /** A row says whether it can be merged, so its Merge button does not offer what gets refused. */
+  const toRow = Effect.fn("CodeCommitPullRequestProvider.toRow")(function* (
+    at: CodeCommitCli.Location,
+    pr: Json.PullRequestRecord,
+    brief: boolean,
+  ) {
+    const row = toChangeRequest(at, pr);
+    if (brief || row.state !== "open") return row;
+    const status = yield* readStatus(at, pr).pipe(Effect.option);
+    return Option.match(status, {
+      onNone: () => row,
+      onSome: ({ decision, mergeability }) => ({ ...row, reviewDecision: decision, mergeability }),
+    });
   });
 
   const getDetail = Effect.fn("CodeCommitPullRequestProvider.getDetail")(function* (input: Input) {
@@ -508,16 +524,20 @@ export const make = Effect.gen(function* () {
           limit: Math.min(input.limit - read, status === "OPEN" ? Infinity : CLOSED_ROWS_PER_READ),
           authorArn,
         });
-        const records = yield* Effect.forEach(ids, (id) => cli.getPullRequest(at, Number(id)), {
+        const records = yield* Effect.forEach(ids, (id) => cli.getListedPullRequest(at, id), {
           concurrency: "unbounded",
         });
         read += ids.length;
-        items.push(
-          ...records
+        const wanted = records.filter(
+          (pr) =>
             // One that closed since it was listed comes back in the closed list.
-            .filter((pr) => pr.pullRequestStatus === status)
-            .map((pr) => toChangeRequest(at, pr))
-            .filter((item) => input.state === "all" || item.state === input.state),
+            pr.pullRequestStatus === status &&
+            (input.state === "all" || Json.pullRequestState(pr) === input.state),
+        );
+        items.push(
+          ...(yield* Effect.forEach(wanted, (pr) => toRow(at, pr, input.brief ?? false), {
+            concurrency: STATUS_READS_AT_ONCE,
+          })),
         );
         position = more
           ? { status, after: [...after, ...ids] }
@@ -530,8 +550,9 @@ export const make = Effect.gen(function* () {
         items,
         truncated: position !== null,
         continues: true,
-        // AWS lists merged and closed together; T3 reads a few more pages when this drops many.
-        thinned: items.length < read,
+        // AWS lists merged and closed together. T3 reads a few more pages when this kept none;
+        // doing that for every page that lost a row costs more reads than AWS allows at once.
+        thinned: items.length === 0 && read > 0,
         ...(position === null ? {} : { resumeAfter: encodeListPosition(position) }),
       };
     }, mapError),

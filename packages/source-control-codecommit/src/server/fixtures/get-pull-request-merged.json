@@ -3,8 +3,8 @@
     "pullRequestId": "102",
     "title": "Add login form",
     "description": "Add a login form with validation.",
-    "lastActivityDate": "2026-10-15T14:48:11.400000+02:00",
-    "creationDate": "2026-10-14T18:50:32.679000+02:00",
+    "lastActivityDate": 1792068491.4,
+    "creationDate": 1791996632.679,
     "pullRequestStatus": "CLOSED",
     "authorArn": "arn:aws:sts::123456789012:assumed-role/AWSReservedSSO_Developer_abcdef/bob",
     "pullRequestTargets": [
@@ -31,8 +31,8 @@
         "approvalRuleName": "Require one approval",
         "approvalRuleContent": "{\"Version\":\"2018-11-08\",\"DestinationReferences\":[\"refs/heads/main\",\"refs/heads/release/*\",\"refs/heads/staging\"],\"Statements\":[{\"Type\":\"Approvers\",\"NumberOfApprovalsNeeded\":\"1\",\"ApprovalPoolMembers\":[\"arn:aws:sts::123456789012:assumed-role/AWSReservedSSO_Developer_*\"]}]}",
         "ruleContentSha256": "197c732d4797a8bbfb609d6a952875cb174059fe1ba228a66d91fd735281ad4a",
-        "lastModifiedDate": "2026-10-14T18:50:32.679000+02:00",
-        "creationDate": "2026-10-14T18:50:32.679000+02:00",
+        "lastModifiedDate": 1791996632.679,
+        "creationDate": 1791996632.679,
         "lastModifiedUser": "alice",
         "originApprovalRuleTemplate": {
           "approvalRuleTemplateId": "2054e9c4-6de7-80bb-5477-b0c2aff9f366",

@@ -1,7 +1,17 @@
 import type { PullRequestActor } from "@t3tools/contracts/pullRequest";
 import * as Schema from "effect/Schema";
+import * as SchemaTransformation from "effect/SchemaTransformation";
 
-const date = Schema.DateFromString;
+/** AWS sends seconds with a fraction. */
+const date = Schema.Finite.pipe(
+  Schema.decodeTo(
+    Schema.DateFromMillis,
+    SchemaTransformation.transform({
+      decode: (seconds) => Math.round(seconds * 1000),
+      encode: (millis) => millis / 1000,
+    }),
+  ),
+);
 
 const blob = Schema.Struct({
   blobId: Schema.String,
@@ -30,7 +40,8 @@ export const PullRequest = Schema.Struct({
     creationDate: date,
     lastActivityDate: date,
     pullRequestStatus: Schema.Literals(["OPEN", "CLOSED"]),
-    authorArn: Schema.String,
+    // Some older pull requests come without an author.
+    authorArn: Schema.optionalKey(Schema.String),
     revisionId: Schema.String,
     approvalRules: Schema.Array(Schema.Struct({ approvalRuleId: Schema.String })),
     pullRequestTargets: Schema.NonEmptyArray(
@@ -52,6 +63,14 @@ export const PullRequestIds = Schema.Struct({
   pullRequestIds: Schema.Array(Schema.String),
   nextToken: Schema.optionalKey(Schema.String),
 });
+
+/** What `aws configure export-credentials --format process` prints. */
+export const Credentials = Schema.Struct({
+  AccessKeyId: Schema.String,
+  SecretAccessKey: Schema.RedactedFromValue(Schema.String),
+  SessionToken: Schema.optionalKey(Schema.RedactedFromValue(Schema.String)),
+});
+export type Credentials = typeof Credentials.Type;
 
 export const CallerIdentity = Schema.Struct({ Arn: Schema.String, Account: Schema.String });
 
@@ -102,7 +121,7 @@ export const Comment = Schema.Struct({
   content: Schema.optionalKey(Schema.String),
   creationDate: date,
   lastModifiedDate: date,
-  authorArn: Schema.String,
+  authorArn: Schema.optionalKey(Schema.String),
   deleted: Schema.Boolean,
   inReplyTo: Schema.optionalKey(Schema.String),
 });
@@ -126,6 +145,9 @@ export function actorFromArn(arn: string): PullRequestActor {
   return { login: arn.split("/").at(-1) || arn, name: null, avatarUrl: null };
 }
 
+export const authorOf = ({ authorArn }: { readonly authorArn?: string }): PullRequestActor | null =>
+  authorArn === undefined ? null : actorFromArn(authorArn);
+
 export const pullRequestState = (pr: PullRequestRecord) =>
   pr.pullRequestTargets[0].mergeMetadata?.isMerged
     ? "merged"
@@ -140,7 +162,7 @@ export const normalizeComment = (comment: Comment, viewerArn: string) => {
   const modifiedAt = comment.lastModifiedDate.toISOString();
   return {
     id: comment.commentId,
-    author: actorFromArn(comment.authorArn),
+    author: authorOf(comment),
     body: comment.deleted ? "[deleted]" : (comment.content ?? ""),
     createdAt,
     editedAt: modifiedAt === createdAt ? null : modifiedAt,

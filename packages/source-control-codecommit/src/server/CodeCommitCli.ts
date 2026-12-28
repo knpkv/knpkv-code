@@ -7,8 +7,9 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
-import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
+import * as HttpClient from "effect/http/HttpClient";
 
 import {
   codeCommitHost,
@@ -17,6 +18,7 @@ import {
   parseCodeCommitRemote,
   parseCodeCommitRepository,
 } from "../shared/codeCommitRemote.ts";
+import * as Api from "./codeCommitApi.ts";
 import * as Errors from "./codeCommitErrors.ts";
 import * as Json from "./codeCommitJson.ts";
 
@@ -25,6 +27,9 @@ const PAGE_SIZE = 100;
 const DEFAULT_OWNER = "default";
 // Someone can point a profile at another account while T3 runs; reads notice it after this long.
 const IDENTITY_TTL = "1 minute";
+const CLOSED_TTL = "12 hours";
+// More at once only makes AWS refuse sooner; see `retryThrottled`.
+const LIST_READS_AT_ONCE = 4;
 
 // The AWS CLI reads a file for an argument that starts with file://, but not inside JSON.
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Json));
@@ -94,70 +99,62 @@ export function profileFromCredentialConfig(config: string, remoteUrl: string): 
 
 const sameName = (left: string, right: string) => left.toLowerCase() === right.toLowerCase();
 
+const decodeAnswer =
+  <S extends Schema.Codec<unknown, unknown, never, never>>(operation: string, schema: S) =>
+  (answer: string) =>
+    Schema.decodeEffect(Schema.fromJsonString(schema))(answer).pipe(
+      Effect.mapError((cause) => new Errors.CodeCommitDecodeError({ operation, cause })),
+    );
+
 const make = Effect.gen(function* () {
   const host = yield* SourceControlHost.SourceControlHost;
+  const httpClient = yield* HttpClient.HttpClient;
   const fileSystem = yield* FileSystem.FileSystem;
   const profilesByOwner = yield* Ref.make<ReadonlyMap<string, Location>>(new Map());
 
-  const execute = Effect.fn("CodeCommitCli.execute")(
-    function* (input: {
-      readonly cwd: string;
-      readonly args: ReadonlyArray<string>;
-      readonly profile: string | null;
-      readonly region?: string;
-    }) {
-      const operation = input.args[1] ?? "aws";
-      const result = yield* host.process
-        .run({
-          operation: `CodeCommitCli.${operation}`,
-          command: "aws",
-          cwd: input.cwd,
-          args: [
-            ...input.args,
-            "--output",
-            "json",
-            "--no-cli-pager",
-            ...(input.region ? ["--region", input.region] : []),
-            ...(input.profile ? ["--profile", input.profile] : []),
-          ],
-          allowNonZeroExit: true,
-          timeoutMs: 30_000,
-          maxOutputBytes: 4 * 1024 * 1024,
-          concurrency: { key: "codecommit", limit: 6 },
-        })
-        .pipe(
-          Effect.mapError((cause) =>
-            isMissingExecutable(cause)
-              ? new Errors.CodeCommitCliUnavailableError({ operation })
-              : new Errors.CodeCommitCommandFailedError({ operation }),
-          ),
-        );
-      if (result.exitCode !== 0)
-        return yield* Errors.classifyCodeCommitFailure(operation, result.stderr, input.profile);
-      if (result.stdoutTruncated || result.stdoutInvalidUtf8)
-        return yield* new Errors.CodeCommitDecodeError({ operation });
-      return result.stdout;
-    },
-    Effect.retry({
-      while: (error) => error._tag === "CodeCommitThrottledError",
-      schedule: Schedule.exponential("500 millis").pipe(Schedule.jittered),
-      times: 4,
-    }),
-  );
-
-  const json = Effect.fn("CodeCommitCli.json")(function* <
-    S extends Schema.Codec<unknown, unknown, never, never>,
-  >(at: Pick<Location, "cwd" | "profile" | "region">, args: ReadonlyArray<string>, schema: S) {
-    const raw = yield* execute({ cwd: at.cwd, args, profile: at.profile, region: at.region });
-    return yield* Schema.decodeEffect(Schema.fromJsonString(schema))(raw).pipe(
-      Effect.mapError(
-        (cause) => new Errors.CodeCommitDecodeError({ operation: args[1] ?? "aws", cause }),
-      ),
-    );
-  });
+  const execute = Effect.fn("CodeCommitCli.execute")(function* (input: {
+    readonly cwd: string;
+    readonly args: ReadonlyArray<string>;
+    readonly profile: string | null;
+    readonly region?: string;
+  }) {
+    const operation = input.args[1] ?? "aws";
+    const result = yield* host.process
+      .run({
+        operation: `CodeCommitCli.${operation}`,
+        command: "aws",
+        cwd: input.cwd,
+        args: [
+          ...input.args,
+          "--output",
+          "json",
+          "--no-cli-pager",
+          ...(input.region ? ["--region", input.region] : []),
+          ...(input.profile ? ["--profile", input.profile] : []),
+        ],
+        allowNonZeroExit: true,
+        timeoutMs: 30_000,
+        maxOutputBytes: 4 * 1024 * 1024,
+        concurrency: { key: "codecommit", limit: 6 },
+      })
+      .pipe(
+        Effect.mapError((cause) =>
+          isMissingExecutable(cause)
+            ? new Errors.CodeCommitCliUnavailableError({ operation })
+            : new Errors.CodeCommitCommandFailedError({ operation }),
+        ),
+      );
+    if (result.exitCode !== 0)
+      return yield* Errors.classifyCodeCommitFailure(operation, result.stderr, input.profile);
+    if (result.stdoutTruncated || result.stdoutInvalidUtf8)
+      return yield* new Errors.CodeCommitDecodeError({ operation });
+    return result.stdout;
+  }, Api.retryThrottled);
 
   const readCaller = (at: Pick<Location, "cwd" | "profile" | "region">) =>
-    json(at, ["sts", "get-caller-identity"], Json.CallerIdentity);
+    execute({ ...at, args: ["sts", "get-caller-identity"] }).pipe(
+      Effect.flatMap(decodeAnswer("get-caller-identity", Json.CallerIdentity)),
+    );
 
   const credentialKey = (at: Pick<Location, "profile" | "region">) =>
     `${at.region}\u0000${at.profile ?? ""}`;
@@ -170,6 +167,47 @@ const make = Effect.gen(function* () {
   );
   const getCallerIdentity = (at: Pick<Location, "profile" | "region">) =>
     Cache.get(callers, credentialKey(at));
+
+  // Kept in memory only. The AWS CLI renews temporary ones minutes before they expire.
+  const credentials = yield* Cache.makeWith(
+    (key: string) => {
+      const [region = "", profile = ""] = key.split("\u0000");
+      const operation = "export-credentials";
+      return execute({
+        cwd: ".",
+        profile: profile || null,
+        region,
+        args: ["configure", operation, "--format", "process"],
+      }).pipe(
+        Effect.flatMap(Schema.decodeEffect(Schema.fromJsonString(Json.Credentials))),
+        // The cause would hold the credentials.
+        Effect.catchTags({
+          SchemaError: () => Effect.fail(new Errors.CodeCommitDecodeError({ operation })),
+        }),
+      );
+    },
+    { capacity: 64, timeToLive: (exit) => (Exit.isSuccess(exit) ? IDENTITY_TTL : 0) },
+  );
+
+  const read = Effect.fn("CodeCommitCli.read")(function* <
+    S extends Schema.Codec<unknown, unknown, never, never>,
+  >(
+    { region, profile }: Pick<Location, "profile" | "region">,
+    operation: Api.ReadOperation,
+    input: Schema.JsonObject,
+    schema: S,
+  ) {
+    const key = credentialKey({ region, profile });
+    const answer = yield* Cache.get(credentials, key).pipe(
+      Effect.flatMap((signedIn) =>
+        Api.send(httpClient, { region, profile, credentials: signedIn, operation, input }).pipe(
+          Api.retryThrottled,
+        ),
+      ),
+      Effect.tapErrorTag("CodeCommitCredentialsError", () => Cache.invalidate(credentials, key)),
+    );
+    return yield* decodeAnswer(operation, schema)(answer);
+  });
 
   // An SSO profile names its account in the AWS config, which stays readable while signed out.
   const accounts = yield* Cache.makeWith(
@@ -296,11 +334,38 @@ const make = Effect.gen(function* () {
     });
   });
 
-  const read = <S extends Schema.Codec<unknown, unknown, never, never>>(
-    at: Location,
-    args: ReadonlyArray<string>,
-    schema: S,
-  ) => json(at, ["codecommit", ...args], schema);
+  const requireRepository = (at: Pick<Location, "repository">, pr: Json.PullRequestRecord) =>
+    // Numbers are unique per account, so another repository's pull request can answer.
+    sameName(pr.pullRequestTargets[0].repositoryName, at.repository)
+      ? Effect.succeed(pr)
+      : new Errors.CodeCommitNotFoundError({
+          operation: "get-pull-request",
+          resource: "pull-request",
+        });
+
+  const readPullRequest = (at: Pick<Location, "profile" | "region">, pullRequestId: string) =>
+    read(at, "get-pull-request", { pullRequestId }, Json.PullRequest).pipe(
+      Effect.map((answer) => answer.pullRequest),
+    );
+
+  const listSlots = yield* Cache.make({
+    capacity: 64,
+    lookup: (_: string) => Semaphore.make(LIST_READS_AT_ONCE),
+  });
+  // A closed pull request cannot be edited or opened again, so lists read each one once.
+  const listed = yield* Cache.makeWith(
+    Effect.fn("CodeCommitCli.readListed")(function* (key: string) {
+      const [region = "", profileName = "", , pullRequestId = ""] = key.split("\u0000");
+      const at = { region, profile: profileName || null };
+      const slots = yield* Cache.get(listSlots, credentialKey(at));
+      return yield* slots.withPermit(readPullRequest(at, pullRequestId));
+    }),
+    {
+      capacity: 1000,
+      timeToLive: (exit) =>
+        Exit.isSuccess(exit) && exit.value.pullRequestStatus === "CLOSED" ? CLOSED_TTL : 0,
+    },
+  );
 
   const readPages = Effect.fn("CodeCommitCli.readPages")(function* <A, E, R>(
     page: (
@@ -341,99 +406,66 @@ const make = Effect.gen(function* () {
     ) =>
       read(
         at,
-        [
-          "list-pull-requests",
-          "--no-paginate",
-          "--repository-name",
-          at.repository,
-          "--cli-input-json",
-          encodeJson({
-            pullRequestStatus: input.status,
-            maxResults: input.maxResults ?? PAGE_SIZE,
-            ...(input.authorArn ? { authorArn: input.authorArn } : {}),
-            ...(input.nextToken ? { nextToken: input.nextToken } : {}),
-          }),
-        ],
+        "list-pull-requests",
+        {
+          repositoryName: at.repository,
+          pullRequestStatus: input.status,
+          maxResults: input.maxResults ?? PAGE_SIZE,
+          ...(input.authorArn ? { authorArn: input.authorArn } : {}),
+          ...(input.nextToken ? { nextToken: input.nextToken } : {}),
+        },
         Json.PullRequestIds,
       ),
 
-    getPullRequest: Effect.fn("CodeCommitCli.getPullRequest")(function* (
-      at: Location,
-      number: number,
-    ) {
-      const { pullRequest } = yield* read(
-        at,
-        ["get-pull-request", "--pull-request-id", String(number)],
-        Json.PullRequest,
-      );
-      // Numbers are unique per account, so another repository's pull request can answer.
-      if (!sameName(pullRequest.pullRequestTargets[0].repositoryName, at.repository))
-        return yield* new Errors.CodeCommitNotFoundError({
-          operation: "get-pull-request",
-          resource: "pull-request",
-        });
-      return pullRequest;
-    }),
+    getPullRequest: (at: Location, number: number) =>
+      readPullRequest(at, String(number)).pipe(Effect.flatMap((pr) => requireRepository(at, pr))),
 
-    getApprovalStates: (at: Location, pr: Json.PullRequestRecord) =>
+    /** For the rows of a list: a closed one can be hours old. */
+    getListedPullRequest: (at: Location, id: string) =>
+      Cache.get(listed, `${credentialKey(at)}\u0000${at.owner}\u0000${id}`).pipe(
+        Effect.flatMap((pr) => requireRepository(at, pr)),
+      ),
+
+    getApprovalStates: (at: Location, { pullRequestId, revisionId }: Json.PullRequestRecord) =>
       read(
         at,
-        [
-          "get-pull-request-approval-states",
-          "--pull-request-id",
-          pr.pullRequestId,
-          "--revision-id",
-          pr.revisionId,
-        ],
+        "get-pull-request-approval-states",
+        { pullRequestId, revisionId },
         Json.ApprovalStates,
       ),
 
-    evaluateApprovalRules: (at: Location, pr: Json.PullRequestRecord) =>
+    evaluateApprovalRules: (at: Location, { pullRequestId, revisionId }: Json.PullRequestRecord) =>
       read(
         at,
-        [
-          "evaluate-pull-request-approval-rules",
-          "--pull-request-id",
-          pr.pullRequestId,
-          "--revision-id",
-          pr.revisionId,
-        ],
+        "evaluate-pull-request-approval-rules",
+        { pullRequestId, revisionId },
         Json.ApprovalEvaluation,
       ),
 
     getMergeOptions: (at: Location, input: { source: string; destination: string }) =>
       read(
         at,
-        [
-          "get-merge-options",
-          "--repository-name",
-          at.repository,
-          "--source-commit-specifier",
-          input.source,
-          "--destination-commit-specifier",
-          input.destination,
-          "--conflict-detail-level",
-          "LINE_LEVEL",
-        ],
+        "get-merge-options",
+        {
+          repositoryName: at.repository,
+          sourceCommitSpecifier: input.source,
+          destinationCommitSpecifier: input.destination,
+          conflictDetailLevel: "LINE_LEVEL",
+        },
         Json.MergeOptions,
       ),
 
     getMergeConflicts: (at: Location, input: { source: string; destination: string }) =>
       read(
         at,
-        [
-          "get-merge-conflicts",
-          "--repository-name",
-          at.repository,
-          "--source-commit-specifier",
-          input.source,
-          "--destination-commit-specifier",
-          input.destination,
-          "--merge-option",
-          "THREE_WAY_MERGE",
-          "--conflict-detail-level",
-          "LINE_LEVEL",
-        ],
+        "get-merge-conflicts",
+        {
+          repositoryName: at.repository,
+          sourceCommitSpecifier: input.source,
+          destinationCommitSpecifier: input.destination,
+          mergeOption: "THREE_WAY_MERGE",
+          conflictDetailLevel: "LINE_LEVEL",
+        },
         Json.MergeConflicts,
       ),
 
@@ -441,19 +473,14 @@ const make = Effect.gen(function* () {
       readPages((token) =>
         read(
           at,
-          [
-            "get-differences",
-            "--no-paginate",
-            "--repository-name",
-            at.repository,
-            "--cli-input-json",
-            encodeJson({
-              beforeCommitSpecifier: input.before,
-              afterCommitSpecifier: input.after,
-              MaxResults: PAGE_SIZE,
-              ...(token ? { NextToken: token } : {}),
-            }),
-          ],
+          "get-differences",
+          {
+            repositoryName: at.repository,
+            beforeCommitSpecifier: input.before,
+            afterCommitSpecifier: input.after,
+            MaxResults: PAGE_SIZE,
+            ...(token ? { NextToken: token } : {}),
+          },
           Json.Differences,
         ).pipe(Effect.map((page) => ({ items: page.differences, nextToken: page.NextToken }))),
       ),
@@ -471,7 +498,8 @@ const make = Effect.gen(function* () {
         return local.value.stdout;
       const { content } = yield* read(
         at,
-        ["get-blob", "--repository-name", at.repository, "--blob-id", blobId],
+        "get-blob",
+        { repositoryName: at.repository, blobId },
         Json.Blob,
       );
       return Buffer.from(content, "base64").toString("utf8");
@@ -481,16 +509,12 @@ const make = Effect.gen(function* () {
       readPages((token) =>
         read(
           at,
-          [
-            "get-comments-for-pull-request",
-            "--no-paginate",
-            "--cli-input-json",
-            encodeJson({
-              pullRequestId: String(number),
-              maxResults: PAGE_SIZE,
-              ...(token ? { nextToken: token } : {}),
-            }),
-          ],
+          "get-comments-for-pull-request",
+          {
+            pullRequestId: String(number),
+            maxResults: PAGE_SIZE,
+            ...(token ? { nextToken: token } : {}),
+          },
           Json.Comments,
         ).pipe(
           Effect.map((page) => ({
@@ -501,7 +525,7 @@ const make = Effect.gen(function* () {
       ),
 
     getRepository: (at: Location) =>
-      read(at, ["get-repository", "--repository-name", at.repository], Json.Repository).pipe(
+      read(at, "get-repository", { repositoryName: at.repository }, Json.Repository).pipe(
         Effect.map((result) => result.repositoryMetadata),
       ),
 

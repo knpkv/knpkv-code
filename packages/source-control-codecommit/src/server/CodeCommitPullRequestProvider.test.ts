@@ -1,15 +1,21 @@
-// oxlint-disable-next-line effecttsgo/node-builtin-import -- Reads AWS CLI captures from fixture files.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Reads AWS captures from fixture files.
 import * as NodeFS from "node:fs";
+import * as NodeUtil from "node:util";
 
 import { expect, it } from "@effect/vitest";
 import type { SourceControlProcessInput } from "@t3tools/source-control-core/server/SourceControlHost";
 import * as TestHost from "@t3tools/source-control-testing/TestSourceControlHost";
+import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as HttpClient from "effect/http/HttpClient";
+import type * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
@@ -33,16 +39,53 @@ const decodeText = Schema.decodeSync(
   Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json)),
 );
 
-type Answer = ReturnType<typeof TestHost.processOutput>;
-const answer = (value: Schema.Json) => TestHost.processOutput(encode(value));
-const failure = (stderr: string) =>
-  TestHost.processOutput("", { stderr, exitCode: ChildProcessSpawner.ExitCode(254) });
+/** One call to AWS, through the CLI or signed over HTTPS. */
+interface AwsCall {
+  readonly via: "cli" | "https";
+  readonly operation: string;
+  readonly profile: string;
+  readonly input: Readonly<Record<string, Schema.Json>>;
+  readonly args: ReadonlyArray<string>;
+  readonly sessionToken: string;
+}
 
-const argument = (request: SourceControlProcessInput, name: string) =>
-  request.args[request.args.indexOf(name) + 1] ?? "";
-const operationOf = (request: SourceControlProcessInput) => request.args[1] ?? "";
-const jsonInput = (request: SourceControlProcessInput) =>
-  decodeText(argument(request, "--cli-input-json"));
+type Answer = { readonly text: string } | { readonly exception: string; readonly stderr?: string };
+const answer = (value: Schema.Json): Answer => ({ text: encode(value) });
+const file = (name: string): Answer => ({ text: fixture(name) });
+
+const argumentOf = (args: ReadonlyArray<string>, name: string) =>
+  args.includes(name) ? (args[args.indexOf(name) + 1] ?? "") : "";
+const argument = (call: AwsCall, name: string) => argumentOf(call.args, name);
+
+const cliCall = ({ args }: SourceControlProcessInput): AwsCall => ({
+  via: "cli",
+  operation: args[1] ?? "",
+  profile: argumentOf(args, "--profile"),
+  input: decodeText(argumentOf(args, "--cli-input-json") || "{}"),
+  args,
+  sessionToken: "",
+});
+
+/** The fake sign-in uses the profile's name as the access key, so a request says who signed it. */
+const httpsCall = ({ headers, body }: HttpClientRequest.HttpClientRequest): AwsCall => ({
+  via: "https",
+  operation: (headers["x-amz-target"]?.split(".")[1] ?? "")
+    .replace(/\B[A-Z]/gu, (letter) => `-${letter}`)
+    .toLowerCase(),
+  profile: /Credential=(\w+)\//u.exec(headers.authorization ?? "")?.[1] ?? "",
+  input: decodeText(body._tag === "Uint8Array" ? new TextDecoder().decode(body.body) : "{}"),
+  args: [],
+  sessionToken: headers["x-amz-security-token"] ?? "",
+});
+
+const SECRET = "secret-access-key";
+const signIn = (profile: string, sessionToken = "session-token") =>
+  answer({
+    Version: 1,
+    AccessKeyId: profile,
+    SecretAccessKey: SECRET,
+    SessionToken: sessionToken,
+  });
 
 const RESPONSES: Readonly<Record<string, string>> = {
   "get-pull-request": "get-pull-request-open.json",
@@ -60,24 +103,51 @@ const callerOf = (account: string) =>
 
 /** Checkouts `/first` and `/second` hold the same repository name in two AWS accounts. */
 const setup = Effect.fn("test.setup")(function* (
-  override: (request: SourceControlProcessInput) => Answer | undefined = () => undefined,
+  override: (call: AwsCall) => Answer | undefined = () => undefined,
 ) {
-  const requests: Array<SourceControlProcessInput> = [];
-  const services = Layer.merge(
+  const requests: Array<AwsCall> = [];
+  const respond = (call: AwsCall): Answer => {
+    requests.push(call);
+    const overridden = override(call);
+    if (overridden) return overridden;
+    const account = ACCOUNTS[call.profile] ?? "";
+    if (call.operation === "get-caller-identity") return callerOf(account);
+    if (call.operation === "export-credentials") return signIn(call.profile);
+    if (call.args[0] === "configure") return { text: `${account}\n` };
+    const response = RESPONSES[call.operation];
+    return response === undefined ? { text: "{}" } : file(response);
+  };
+  const services = Layer.mergeAll(
     FileSystem.layerNoop({}),
+    Layer.succeed(
+      HttpClient.HttpClient,
+      HttpClient.make((request) =>
+        Effect.sync(() => {
+          const result = respond(httpsCall(request));
+          return HttpClientResponse.fromWeb(
+            request,
+            "text" in result
+              ? new Response(result.text)
+              : new Response(encode({ __type: `com.amazonaws#${result.exception}` }), {
+                  status: 400,
+                }),
+          );
+        }),
+      ),
+    ),
     TestHost.layer({
       process: {
         run: (request) =>
           Effect.sync(() => {
-            requests.push(request);
-            const overridden = override(request);
-            if (overridden) return overridden;
-            const operation = operationOf(request);
-            const account = ACCOUNTS[argument(request, "--profile")] ?? "";
-            if (operation === "get-caller-identity") return callerOf(account);
-            if (request.args[0] === "configure") return TestHost.processOutput(`${account}\n`);
-            const file = RESPONSES[operation];
-            return TestHost.processOutput(file === undefined ? "{}" : fixture(file));
+            const result = respond(cliCall(request));
+            return "text" in result
+              ? TestHost.processOutput(result.text)
+              : TestHost.processOutput("", {
+                  stderr:
+                    result.stderr ??
+                    `An error occurred (${result.exception}) when calling the Test operation: text`,
+                  exitCode: ChildProcessSpawner.ExitCode(254),
+                });
           }),
       },
       git: {
@@ -116,7 +186,7 @@ const setup = Effect.fn("test.setup")(function* (
     Effect.provide(services),
   );
   const writes = () =>
-    requests.filter((request) => /^(?:merge|update|post|create)-/u.test(operationOf(request)));
+    requests.filter((call) => /^(?:merge|update|post|create)-/u.test(call.operation));
   return { provider, sourceControl, requests, writes };
 });
 
@@ -129,25 +199,27 @@ const listing = {
   limit: 1,
 } as const;
 
-const withRules = (approved: boolean) => (request: SourceControlProcessInput) =>
-  operationOf(request) === "evaluate-pull-request-approval-rules"
+const withRules = (approved: boolean) => (call: AwsCall) =>
+  call.operation === "evaluate-pull-request-approval-rules"
     ? answer({ evaluation: { approved, approvalRulesNotSatisfied: approved ? [] : ["Two"] } })
     : undefined;
-const withOverriddenRules = (request: SourceControlProcessInput) =>
-  operationOf(request) === "evaluate-pull-request-approval-rules"
+const withOverriddenRules = (call: AwsCall) =>
+  call.operation === "evaluate-pull-request-approval-rules"
     ? answer({ evaluation: { approved: false, overridden: true, approvalRulesNotSatisfied: [] } })
     : undefined;
-const withConflicts = (request: SourceControlProcessInput) =>
-  operationOf(request) === "get-merge-conflicts" ? answer({ mergeable: false }) : undefined;
-const withoutRulesOrApprovals = (request: SourceControlProcessInput) =>
-  operationOf(request) === "get-pull-request"
-    ? TestHost.processOutput(
-        fixture("get-pull-request-open.json").replace(
+const withConflicts = (call: AwsCall) =>
+  call.operation === "get-merge-conflicts" ? answer({ mergeable: false }) : undefined;
+const withUnknownConflicts = (call: AwsCall) =>
+  call.operation === "get-merge-conflicts" ? { exception: "InternalFailure" } : undefined;
+const withoutRulesOrApprovals = (call: AwsCall) =>
+  call.operation === "get-pull-request"
+    ? {
+        text: fixture("get-pull-request-open.json").replace(
           /"approvalRules": \[[\s\S]*\]/u,
           '"approvalRules": []',
         ),
-      )
-    : operationOf(request) === "get-pull-request-approval-states"
+      }
+    : call.operation === "get-pull-request-approval-states"
       ? answer({ approvals: [] })
       : undefined;
 
@@ -160,8 +232,8 @@ it.effect.each([
     const [mergeMethod, command] = row;
     const { provider, writes } = yield* setup();
     yield* provider.runAction({ ...input, action: "merge", mergeMethod, expectedHeadSha: HEAD });
-    expect(writes().map(operationOf)).toEqual([`merge-pull-request-by-${command}`]);
-    expect(writes().map((request) => argument(request, "--source-commit-id"))).toEqual([HEAD]);
+    expect(writes().map((call) => call.operation)).toEqual([`merge-pull-request-by-${command}`]);
+    expect(writes().map((call) => argument(call, "--source-commit-id"))).toEqual([HEAD]);
   }),
 );
 
@@ -177,10 +249,8 @@ it.effect.each([
   { why: "its branch moved", head: "0".repeat(40), text: "source branch changed" },
   {
     why: "it is closed",
-    override: (request: SourceControlProcessInput) =>
-      operationOf(request) === "get-pull-request"
-        ? TestHost.processOutput(fixture("get-pull-request-merged.json"))
-        : undefined,
+    override: (call: AwsCall) =>
+      call.operation === "get-pull-request" ? file("get-pull-request-merged.json") : undefined,
     text: "already closed",
   },
 ])("refuses to merge a pull request when $why", ({ override, head = HEAD, text }) =>
@@ -198,17 +268,43 @@ it.effect.each([
   { why: "approved and mergeable", override: undefined, actions: ["merge", "close"] },
   { why: "not approved", override: withRules(false), actions: ["close"] },
   { why: "conflicting", override: withConflicts, actions: ["close"] },
-  {
-    why: "of unknown mergeability",
-    override: (request: SourceControlProcessInput) =>
-      operationOf(request) === "get-merge-conflicts" ? failure("connection reset") : undefined,
-    actions: ["close"],
-  },
+  { why: "of unknown mergeability", override: withUnknownConflicts, actions: ["close"] },
 ])("offers $actions on a pull request that is $why", ({ override, actions }) =>
   Effect.gen(function* () {
     const { provider } = yield* setup(override);
     const detail = yield* provider.getChangeRequest(input);
     expect(detail.viewerPermissions.actions).toEqual(actions);
+  }),
+);
+
+it.effect.each([
+  { why: "ready", override: undefined, reviewDecision: "approved", mergeability: "mergeable" },
+  {
+    why: "not approved",
+    override: withRules(false),
+    reviewDecision: "review-required",
+    mergeability: "mergeable",
+  },
+  {
+    why: "conflicting",
+    override: withConflicts,
+    reviewDecision: "approved",
+    mergeability: "conflicting",
+  },
+  {
+    why: "of unknown mergeability",
+    override: withUnknownConflicts,
+    reviewDecision: "approved",
+    mergeability: "unknown",
+  },
+])("says in the list that an open pull request is $why", ({ override, ...status }) =>
+  Effect.gen(function* () {
+    const { provider } = yield* setup(override);
+    const { items } = yield* provider.listChangeRequests(listing);
+    expect(items[0]).toMatchObject({
+      reviewDecision: status.reviewDecision,
+      mergeability: status.mergeability,
+    });
   }),
 );
 
@@ -226,16 +322,14 @@ it.effect.each([
   {
     why: "the profile now signs in to another account",
     target: input,
-    override: (request: SourceControlProcessInput) =>
-      operationOf(request) === "get-caller-identity" ? callerOf("222222222222") : undefined,
+    override: (call: AwsCall) =>
+      call.operation === "get-caller-identity" ? callerOf("222222222222") : undefined,
   },
   {
     why: "the number belongs to another repository",
     target: input,
-    override: (request: SourceControlProcessInput) =>
-      operationOf(request) === "get-pull-request"
-        ? TestHost.processOutput(fixture("get-pull-request-closed.json"))
-        : undefined,
+    override: (call: AwsCall) =>
+      call.operation === "get-pull-request" ? file("get-pull-request-closed.json") : undefined,
   },
 ])("writes nothing when $why", ({ target, override }) =>
   Effect.gen(function* () {
@@ -274,19 +368,21 @@ it.effect("keeps one repository name in two accounts apart", () =>
         repository: `${account}/demo-repo`,
       });
       expect(page.items[0]?.url).toContain(`account=${account}`);
-      expect(new Set(requests.map((request) => argument(request, "--profile")))).toEqual(
-        new Set([profile]),
-      );
+      expect(new Set(requests.map((call) => call.profile))).toEqual(new Set([profile]));
+      expect(new Set(requests.map((call) => call.via))).toContain("https");
     }
   }),
 );
 
 it.effect("names the profile whose sign-in expired and how to sign in again", () =>
   Effect.gen(function* () {
-    const { provider } = yield* setup((request) =>
-      request.args[0] === "configure"
+    const { provider } = yield* setup((call) =>
+      call.operation === "get"
         ? undefined
-        : failure("Error when retrieving token from sso: Token has expired and refresh failed"),
+        : {
+            exception: "",
+            stderr: "Error when retrieving token from sso: Token has expired and refresh failed",
+          },
     );
     const error = yield* provider.listChangeRequests(listing).pipe(Effect.flip);
     expect(error.reason).toBe("unauthenticated");
@@ -294,37 +390,97 @@ it.effect("names the profile whose sign-in expired and how to sign in again", ()
   }),
 );
 
+it.effect("signs with new credentials after a minute, and at once when AWS refused them", () =>
+  Effect.gen(function* () {
+    let signIns = 0;
+    let refused = false;
+    const { provider, requests } = yield* setup((call) =>
+      call.operation === "export-credentials"
+        ? signIn(call.profile, `token-${++signIns}`)
+        : refused && call.via === "https"
+          ? { exception: "ExpiredTokenException" }
+          : undefined,
+    );
+    const tokens = Effect.fn("test.tokens")(function* () {
+      requests.length = 0;
+      const result = yield* provider.listChangeRequests(listing).pipe(Effect.result);
+      const signed = requests.filter((call) => call.via === "https");
+      return [result._tag, ...new Set(signed.map((call) => call.sessionToken))];
+    });
+    expect(yield* tokens()).toEqual(["Success", "token-1"]);
+    expect(yield* tokens()).toEqual(["Success", "token-1"]);
+    yield* TestClock.adjust("2 minutes");
+    expect(yield* tokens()).toEqual(["Success", "token-2"]);
+    refused = true;
+    expect(yield* tokens()).toEqual(["Failure", "token-2"]);
+    refused = false;
+    expect(yield* tokens()).toEqual(["Success", "token-3"]);
+  }),
+);
+
 it.effect.each([
-  { failures: 2, outcome: "Success" },
-  { failures: 100, outcome: "Failure" },
-])("retries a throttled sign-in, $failures times refused: $outcome", ({ failures, outcome }) =>
+  { why: "AWS refuses the request", answers: { exception: "SignatureDoesNotMatch" } },
+  { why: "AWS answers with something else", answers: { text: "[]" } },
+  { why: "the AWS CLI prints half an answer", cli: { text: `{"SecretAccessKey":"${SECRET}"` } },
+])("puts no credentials in an error or an argument when $why", ({ answers, cli }) =>
+  Effect.gen(function* () {
+    const { provider, requests } = yield* setup((call) =>
+      call.via === "https" ? answers : call.operation === "export-credentials" ? cli : undefined,
+    );
+    const exit = yield* provider.listChangeRequests(listing).pipe(Effect.exit);
+    if (exit._tag === "Success") return yield* Effect.die("the list did not fail");
+    const shown = Cause.pretty(exit.cause) + NodeUtil.inspect(exit.cause, { depth: Infinity });
+    expect(shown).toContain("PullRequestProviderError");
+    for (const secret of [SECRET, "session-token"]) {
+      expect(shown).not.toContain(secret);
+      expect(requests.flatMap((call) => call.args).join(" ")).not.toContain(secret);
+    }
+  }),
+);
+
+/** Signing runs outside Effect, where a test cannot tell when a retry starts to wait. */
+const withoutRetryWaits = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const clock = yield* Clock.Clock;
+    return yield* Effect.provideService(effect, Clock.Clock, {
+      ...clock,
+      sleep: (duration) =>
+        Duration.toMillis(duration) < 10_000 ? Effect.yieldNow : clock.sleep(duration),
+    });
+  });
+
+it.effect.each([
+  { operation: "export-credentials", failures: 2, calls: 3 },
+  { operation: "export-credentials", failures: 100, calls: 8 },
+  { operation: "get-pull-request", failures: 2, calls: 3 },
+  { operation: "get-pull-request", failures: 100, calls: 8 },
+])("asks $calls times when AWS throttles $operation $failures times", (row) =>
   Effect.gen(function* () {
     let refused = 0;
-    const { provider } = yield* setup((request) =>
-      operationOf(request) === "list-pull-requests" && refused++ < failures
-        ? failure(
-            "An error occurred (TooManyRequestsException) when calling the GetRoleCredentials operation: HTTP 429",
-          )
+    const { provider, requests } = yield* setup((call) =>
+      call.operation === row.operation && refused++ < row.failures
+        ? { exception: "TooManyRequestsException" }
         : undefined,
     );
-    const fiber = yield* provider
+    const result = yield* provider
       .listChangeRequests(listing)
-      .pipe(Effect.result, Effect.forkChild({ startImmediately: true }));
-    yield* TestClock.adjust("1 minute");
-    const result = yield* Fiber.join(fiber);
-    expect(result._tag).toBe(outcome);
+      .pipe(Effect.result, withoutRetryWaits);
+    expect(requests.filter((call) => call.operation === row.operation)).toHaveLength(row.calls);
     // Without a resource T3 would pause every account on the host.
-    if (result._tag === "Failure")
-      expect(result.failure).toMatchObject({ reason: "rate-limited", rateLimitResource: "first" });
+    expect(result).toMatchObject(
+      row.failures > row.calls
+        ? { failure: { reason: "rate-limited", rateLimitResource: "first" } }
+        : { _tag: "Success" },
+    );
   }),
 );
 
 it.effect("loses no pull request when one closes between two pages", () =>
   Effect.gen(function* () {
     const closed = new Set(["104"]);
-    const { provider } = yield* setup((request) => {
-      if (operationOf(request) === "list-pull-requests") {
-        const { pullRequestStatus, nextToken } = jsonInput(request);
+    const { provider } = yield* setup((call) => {
+      if (call.operation === "list-pull-requests") {
+        const { pullRequestStatus, nextToken } = call.input;
         if (pullRequestStatus === "CLOSED") return answer({ pullRequestIds: [...closed] });
         const page = nextToken === undefined ? ["107", "101"] : ["103", "102"];
         return answer({
@@ -332,13 +488,13 @@ it.effect("loses no pull request when one closes between two pages", () =>
           ...(nextToken === undefined ? { nextToken: "opaque/token=".repeat(50) } : {}),
         });
       }
-      const id = argument(request, "--pull-request-id");
-      return operationOf(request) === "get-pull-request"
-        ? TestHost.processOutput(
-            fixture("get-pull-request-open.json")
+      const id = String(call.input.pullRequestId);
+      return call.operation === "get-pull-request"
+        ? {
+            text: fixture("get-pull-request-open.json")
               .replace('"101"', `"${id}"`)
               .replace('"OPEN"', closed.has(id) ? '"CLOSED"' : '"OPEN"'),
-          )
+          }
         : undefined;
     });
     const numbers: Array<number> = [];
@@ -363,19 +519,54 @@ it.effect("loses no pull request when one closes between two pages", () =>
 
 it.effect("reads ten closed pull requests at a time, also when every one was merged", () =>
   Effect.gen(function* () {
-    const { provider, requests } = yield* setup((request) =>
-      operationOf(request) === "list-pull-requests"
+    const { provider, requests } = yield* setup((call) =>
+      call.operation === "list-pull-requests"
         ? answer({ pullRequestIds: Array.from({ length: 30 }, (_, index) => String(130 - index)) })
-        : operationOf(request) === "get-pull-request"
-          ? TestHost.processOutput(fixture("get-pull-request-merged.json"))
+        : call.operation === "get-pull-request"
+          ? file("get-pull-request-merged.json")
           : undefined,
     );
     const page = yield* provider.listChangeRequests({ ...listing, state: "closed", limit: 99 });
     expect(page).toMatchObject({ items: [], truncated: true, thinned: true });
     expect(page.resumeAfter).toBe("CLOSED:125.124.123.122.121");
-    expect(requests.filter((request) => operationOf(request) === "get-pull-request")).toHaveLength(
-      10,
+    const records = () => requests.filter((call) => call.operation === "get-pull-request");
+    expect(records()).toHaveLength(10);
+    // The merged list needs the same ones, and a closed pull request never changes again.
+    const merged = yield* provider.listChangeRequests({ ...listing, state: "merged", limit: 99 });
+    expect(merged.items).toHaveLength(10);
+    expect(records()).toHaveLength(10);
+  }),
+);
+
+it.effect("leaves the next pages to the reader when a page of closed ones kept a row", () =>
+  Effect.gen(function* () {
+    const { provider } = yield* setup((call) =>
+      call.operation === "list-pull-requests"
+        ? answer({ pullRequestIds: Array.from({ length: 30 }, (_, index) => String(130 - index)) })
+        : call.operation === "get-pull-request"
+          ? {
+              text: fixture("get-pull-request-merged.json").replace(
+                '"isMerged": true',
+                `"isMerged": ${call.input.pullRequestId !== "130"}`,
+              ),
+            }
+          : undefined,
     );
+    const page = yield* provider.listChangeRequests({ ...listing, state: "closed", limit: 99 });
+    expect(page.items).toHaveLength(1);
+    expect(page).toMatchObject({ truncated: true, thinned: false });
+  }),
+);
+
+it.effect("lists a pull request AWS returns without an author", () =>
+  Effect.gen(function* () {
+    const { provider } = yield* setup((call) =>
+      call.operation === "get-pull-request"
+        ? { text: fixture("get-pull-request-merged.json").replace(/"authorArn": .*,/u, "") }
+        : undefined,
+    );
+    const { items } = yield* provider.listChangeRequests({ ...listing, state: "merged" });
+    expect(items.map((item) => item.author)).toEqual([null]);
   }),
 );
 
@@ -404,15 +595,15 @@ it.effect("marks a comment on the old side outdated when it counts lines in anot
         {
           commentId,
           content: "text",
-          creationDate: "2026-10-26T00:00:00Z",
-          lastModifiedDate: "2026-10-26T00:00:00Z",
+          creationDate: 1792972800,
+          lastModifiedDate: 1792972800,
           authorArn: "arn:aws:sts::111111111111:assumed-role/Developer/carol",
           deleted: false,
         },
       ],
     });
-    const { provider } = yield* setup((request) =>
-      operationOf(request) === "get-comments-for-pull-request"
+    const { provider } = yield* setup((call) =>
+      call.operation === "get-comments-for-pull-request"
         ? answer({
             commentsForPullRequestData: [
               comment("same", target.base),
@@ -441,9 +632,9 @@ it.effect("sends what the user typed as data, never as a file the AWS CLI should
     yield* updateComment({ ...input, commentId, kind: "review-comment", body: text });
     yield* updateChangeRequest({ ...input, title: text, body: text });
     expect(writes()).toHaveLength(5);
-    for (const request of writes()) {
-      expect(request.args).not.toContain(text);
-      expect(Object.values(jsonInput(request))).toContain(text);
+    for (const call of writes()) {
+      expect(call.args).not.toContain(text);
+      expect(Object.values(call.input)).toContain(text);
     }
   }),
 );
@@ -469,13 +660,13 @@ it.effect("comments on the side and line the reviewer picked, then approves that
     expect(
       writes()
         .slice(0, -1)
-        .map((request) => jsonInput(request).location),
+        .map((call) => call.input.location),
     ).toEqual([
       { filePath: "old.ts", filePosition: 4, relativeFileVersion: "BEFORE" },
       { filePath: "new.ts", filePosition: 8, relativeFileVersion: "AFTER" },
       { filePath: "new.ts", filePosition: 9, relativeFileVersion: "BEFORE" },
     ]);
-    expect(approval && operationOf(approval)).toBe("update-pull-request-approval-state");
+    expect(approval?.operation).toBe("update-pull-request-approval-state");
     expect(approval && argument(approval, "--revision-id")).toBe(
       "3b29460d1433de14f08568ae68b5ff3e7c0420ad7101fd7a615e15d5ea68cdc3",
     );

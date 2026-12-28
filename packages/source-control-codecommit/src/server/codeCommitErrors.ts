@@ -210,33 +210,48 @@ const MISSING: Readonly<Record<string, CodeCommitNotFoundError["resource"]>> = {
   BlobIdDoesNotExistException: "blob",
 };
 
-/** Never copies AWS's text into the error: it names accounts, roles and users. */
+/** Reads the exception name alone, the one part of AWS's answer an error may repeat. */
+export function classifyCodeCommitException(
+  operation: string,
+  exception: string,
+  profile: string | null,
+): CodeCommitError {
+  if (/Throttl|TooManyRequests|^429$/iu.test(exception))
+    return new CodeCommitThrottledError({ operation, profile });
+  // SSO answers an ended session with UnauthorizedException.
+  if (exception === "UnauthorizedException")
+    return new CodeCommitCredentialsError({ operation, profile, reason: "sso-expired" });
+  if (INVALID_CREDENTIALS.has(exception))
+    return new CodeCommitCredentialsError({ operation, profile, reason: "invalid" });
+  if (/AccessDenied|NotAuthorized|Forbidden/iu.test(exception))
+    return new CodeCommitAccessDeniedError({ operation, profile });
+  const conflict = CONFLICTS[exception];
+  if (conflict) return new CodeCommitConflictError({ operation, reason: conflict });
+  const resource = MISSING[exception];
+  if (resource) return new CodeCommitNotFoundError({ operation, resource });
+  return new CodeCommitCommandFailedError({
+    operation,
+    ...(/^\w{1,100}$/u.test(exception) ? { exception } : {}),
+  });
+}
+
+/** Never copies the AWS CLI's text into the error: it names accounts, roles and users. */
 export function classifyCodeCommitFailure(
   operation: string,
   stderr: string,
   profile: string | null,
 ): CodeCommitError {
   const exception = /An error occurred \(([^)]+)\) when calling/u.exec(stderr)?.[1] ?? "";
-  // SSO throttles credential reads too, and its text also mentions SSO, so this comes first.
-  if (/Throttl|TooManyRequests|^429$/iu.test(exception))
-    return new CodeCommitThrottledError({ operation, profile });
-  // SSO answers an ended session with UnauthorizedException.
-  if (
-    exception === "UnauthorizedException" ||
-    /sso.*(?:expired|invalid)|Token has expired|aws sso login/iu.test(stderr)
-  )
+  const named = classifyCodeCommitException(operation, exception, profile);
+  // SSO throttles credential reads too, and its text also mentions SSO, so the name comes first.
+  if (named._tag !== "CodeCommitCommandFailedError") return named;
+  if (/sso.*(?:expired|invalid)|Token has expired|aws sso login/iu.test(stderr))
     return new CodeCommitCredentialsError({ operation, profile, reason: "sso-expired" });
   if (/config profile .* could not be found/iu.test(stderr))
     return new CodeCommitCredentialsError({ operation, profile, reason: "profile-not-found" });
-  if (/Unable to locate credentials/iu.test(stderr))
+  if (/Unable to (?:locate|retrieve) credentials/iu.test(stderr))
     return new CodeCommitCredentialsError({ operation, profile, reason: "missing" });
-  if (INVALID_CREDENTIALS.has(exception))
-    return new CodeCommitCredentialsError({ operation, profile, reason: "invalid" });
-  if (/AccessDenied|NotAuthorized|Forbidden|explicit deny/iu.test(exception || stderr))
+  if (exception === "" && /AccessDenied|NotAuthorized|Forbidden|explicit deny/iu.test(stderr))
     return new CodeCommitAccessDeniedError({ operation, profile });
-  const conflict = CONFLICTS[exception];
-  if (conflict) return new CodeCommitConflictError({ operation, reason: conflict });
-  const resource = MISSING[exception];
-  if (resource) return new CodeCommitNotFoundError({ operation, resource });
-  return new CodeCommitCommandFailedError({ operation, ...(exception ? { exception } : {}) });
+  return named;
 }
