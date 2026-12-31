@@ -4,7 +4,7 @@ export const APP_NAME = "knpkv Code";
 const UNOFFICIAL_LINE = "An unofficial fork based on the T3 Code source code";
 const APP_ID = "io.github.knpkv.code";
 const URL_SCHEME = "knpkv-code";
-const REPOSITORY = "knpkv/t3code";
+const REPOSITORY = "knpkv/knpkv-code";
 
 export interface Edit {
   readonly file: string;
